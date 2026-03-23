@@ -38,8 +38,8 @@ import torch
 from torch import nn
 
 # ── 复用 QM_encoder 的所有底层组件 ─────────────────────────────────────────────
-import src.charge3net.data.layer as layer_module
-from src.charge3net.data.layer import (
+import src.data.layer as layer_module
+from src.data.layer import (
     sinc_expansion,
     pad_and_stack,
     unpad_and_cat,

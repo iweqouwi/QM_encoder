@@ -10,7 +10,7 @@ from e3nn.o3 import FullyConnectedTensorProduct, TensorProduct, Linear
 from e3nn.util.jit import compile_mode
 from torch import nn
 
-import src.charge3net.data.layer as layer
+import src.data.layer as layer
 
 
 def get_irreps(total_mul, lmax):

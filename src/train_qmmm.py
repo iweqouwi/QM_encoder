@@ -27,12 +27,12 @@ import torch.multiprocessing as mp
 from torch.distributed import init_process_group, destroy_process_group
 
 # ── 项目内部模块导入 ─────────────────────────────────────────────────────────
-from src.charge3net.data.graph_construction import GraphConstructor
-from src.charge3net.data.dataset import DensityDatamodule
-from src.charge3net.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
-from src.charge3net.models.e3 import QMEnvironmentEncoder
-from src.charge3net.models.deepdft_painn import DeepDFTPainnModel
-from src.charge3net.models.loss import LogMSELoss
+from src.data.graph_construction import GraphConstructor
+from src.data.dataset import DensityDatamodule
+from src.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
+from src.models.e3 import QMEnvironmentEncoder
+from src.models.deepdft_painn import DeepDFTPainnModel
+from src.models.loss import LogMSELoss
 from src.trainer import Trainer
 
 

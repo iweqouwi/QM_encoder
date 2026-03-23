@@ -11,15 +11,10 @@
 #   - 参数量约 1.5M (F=128) → 加入 MM 嵌入层后略大于原始 DeepDFT
 #
 # 启动命令（单机多卡）：
-#   nohup python src/train_qmmm.py \
-#     --config configs/train_deepdft_painn_config.yaml \
-#     > results/deepdft_painn_baseline/train.log 2>&1 &
+#   nohup python src/train_qmmm.py  --config configs/train_deepdft_painn_config.yaml > train.log 2>&1 &
 #
 # 断点续训：
-#   nohup python src/train_qmmm.py \
-#     --config configs/train_deepdft_painn_config.yaml \
-#     --checkpoint results/deepdft_painn_baseline/checkpoint.pt \
-#     > results/deepdft_painn_baseline/train.log 2>&1 &
+#   nohup python src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml --checkpoint results/deepdft_painn_baseline/checkpoint.pt train.log 2>&1 &
 # =============================================================================
 
 # ── 随机种子 ───────────────────────────────────────────────────────────────────
@@ -44,12 +39,12 @@ steps: 1000000
 data:
   data_root: "/home/hk/project/qmmm_hdf5"   # HDF5 数据根目录
 
-  batch_size: 2
+  batch_size: 3
 
   # 每个样本训练/验证时随机抽取的探针点数
-  train_probes: 5000
-  val_probes:   1000
-  test_probes:  1000
+  train_probes: 6000
+  val_probes:   10000
+  test_probes:  10000
 
   val_frac: 0.01     # 1% 作为验证集
   split_file: null   # 自定义 split JSON，null 则自动按 val_frac 划分
@@ -111,4 +106,4 @@ optimizer:
 # lr_t = lr_0 × (0.1)^(t/beta)
 # =============================================================================
 scheduler:
-  beta: 70000   # 每 70000 步学习率衰减到原来的 10%
+  beta: 20000   # 每 10000 步学习率衰减到原来的 10%

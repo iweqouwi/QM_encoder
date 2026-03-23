@@ -9,8 +9,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 import numpy as np
 
-from .charge3net.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
-from .charge3net.models.deepdft_painn import DeepDFTPainnModel
+from .models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
+from .models.deepdft_painn import DeepDFTPainnModel
 from .utils import predictions as pred_utils
 
 class Trainer:
@@ -104,15 +104,15 @@ class Trainer:
             output = self.model(batch)
 
             # 🚨 终极拦截！一旦发现输出有 NaN，立刻保存这个“毒药” Batch
-            if torch.isnan(output).any():
-                print(f"\n[致命错误] Step {self.step}: 模型针对当前 Batch 输出了 NaN！")
+            # if torch.isnan(output).any():
+            #     print(f"\n[致命错误] Step {self.step}: 模型针对当前 Batch 输出了 NaN！")
                 
-                # 1. 保存这个作恶的 batch 数据到本地，方便我们稍后离线加载研究
-                torch.save(batch, "poisonous_batch.pt")
-                print("已将导致 NaN 的 batch 数据保存为 poisonous_batch.pt")
+            #     # 1. 保存这个作恶的 batch 数据到本地，方便我们稍后离线加载研究
+            #     torch.save(batch, "poisonous_batch.pt")
+            #     print("已将导致 NaN 的 batch 数据保存为 poisonous_batch.pt")
                 
-                # 2. 强行中断训练，拿着数据去分析
-                raise RuntimeError("前向传播输出 NaN，抓获毒药 Batch！")
+            #     # 2. 强行中断训练，拿着数据去分析
+            #     raise RuntimeError("前向传播输出 NaN，抓获毒药 Batch！")
             # (关键！！) 从字典中单独把真实的标签 batch["probe_target"] 拿出来，和预测值一起算 Loss
             loss = self.criterion(output, batch["probe_target"])
             self.optimizer.zero_grad()
@@ -175,14 +175,24 @@ class Trainer:
 
         for batch in self.valid_dl:
             batch = self._to_device(batch)
-            log_preds = _infer_model(batch)  # 现在输出的是 log 密度
+            log_preds = _infer_model(batch)
 
-            # 关键防御：限制对数值上限，防止 exp 计算后变成 Infinity
             log_preds = torch.clamp(log_preds, max=0.0)
-            preds = torch.exp(log_preds)  # 还原为真实物理密度
+            preds = torch.exp(log_preds) # 将 log(ρ) 转换回物理空间的 ρ 进行评估
 
-            diff = batch["probe_target"] - preds
-            nmape = torch.abs(diff).sum(1) / torch.abs(batch["probe_target"]).sum(1) * 100.
+            # 【修复】：生成 valid_mask 过滤掉 Padding (小于 1e-12 的填充点)
+            target = batch["probe_target"]
+            valid_mask = (target.abs() > 1e-12).float()
+            
+            # 使用 valid_mask 将 Padding 位置的预测误差屏蔽
+            diff = (target - preds) * valid_mask
+            
+            # 分母计算也仅针对有效目标值，并防止除零
+            target_sum = torch.abs(target * valid_mask).sum(dim=1)
+            target_sum = torch.clamp(target_sum, min=1e-8)
+            
+            nmape = torch.abs(diff).sum(dim=1) / target_sum * 100.
+            
             total_count += nmape.shape[0]
             total_nmape += nmape.sum(0)
 

@@ -30,8 +30,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import src.charge3net.data.layer as layer
-from src.charge3net.data.layer import (
+import src.data.layer as layer
+from src.data.layer import (
     sinc_expansion,
     cosine_cutoff,
     pad_and_stack,
@@ -190,28 +190,26 @@ class PaiNNAtomEncoder(nn.Module):
 # ==============================================================================
 # §一  多头层级注意力聚合网络 (Multi-Head JK-Net with Vector Norms)
 # ==============================================================================
-
 class MultiHeadJKNetAggregation(nn.Module):
     """
-    多头 Jumping Knowledge 等变层级注意力聚合（实施文档 §一）。
+    多头 Jumping Knowledge 等变层级注意力聚合（仅使用标量特征版本）。
 
     相比原版 JKNetAggregation 的核心升级：
-      ① 引入矢量模长特征（旋转不变量）参与注意力计算
-      ② 多头机制：将 F 维特征通道分为 H 组，每组独立学习层级选择策略
+      ① 多头机制：将 F 维特征通道分为 H 组，每组独立学习层级选择策略
          使得网络能对短程/长程不同尺度的信息进行解耦式深度选择
+      （已移除矢量模长嵌入，完全规避 torch.sqrt 带来的 NaN 风险，仅靠标量提供上下文）
 
     数学流程：
-      1. 计算矢量模长：n_i^(l) = ||v_i^(l)||_2 ∈ R^F（旋转不变）
-      2. 构建旋转不变描述符：x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
-      3. MLP 计算 H 个注意力 logits：e_i^(l) = MLP_attn(x_i^(l)) ∈ R^H
-      4. 沿层维度 Softmax：a_{i,h}^(l) = softmax_l(e_{i,h}^(l))
-      5. 权重复制展开到 F 维：每个头控制 D=F/H 个通道
-      6. 等变加权求和：
+      1. 提取标量特征：s_i^(l) ∈ R^F
+      2. MLP 计算 H 个注意力 logits：e_i^(l) = MLP_attn(s_i^(l)) ∈ R^H
+      3. 沿层维度 Softmax：a_{i,h}^(l) = softmax_l(e_{i,h}^(l))
+      4. 权重复制展开到 F 维：每个头控制 D=F/H 个通道
+      5. 等变加权求和：
          S_JK = Σ_l â_i^(l) ⊙ s_i^(l) ∈ R^F
          V_JK = Σ_l â_i^(l) ⊙ v_i^(l) ∈ R^{3×F}
 
     SE(3) 等变性保证：
-      - 注意力权重仅来自旋转不变量（标量 + 矢量模长）
+      - 注意力权重完全来自标量（天然旋转不变）
       - 矢量通道的加权求和使用逐通道标量系数，不引入方向偏置
 
     Args:
@@ -235,11 +233,11 @@ class MultiHeadJKNetAggregation(nn.Module):
         F_dim = hidden_size
 
         # ── 多头注意力 MLP ──────────────────────────────────────────────────
-        # 输入：旋转不变描述符 x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
+        # 输入：标量描述符 s_i^(l) ∈ R^F
         # 输出：H 个注意力 logits ∈ R^H
-        # 使用两层 MLP，中间层维度 F（足够的非线性容量）
+        # 修改：输入维度从 2 * F_dim 降为 F_dim
         self.attn_mlp = nn.Sequential(
-            nn.Linear(2 * F_dim, F_dim),
+            nn.Linear(F_dim, F_dim),
             nn.SiLU(),
             nn.Linear(F_dim, num_heads),
         )
@@ -258,30 +256,16 @@ class MultiHeadJKNetAggregation(nn.Module):
         H       = self.num_heads
         D       = self.head_dim
         N_total = scalar_traj[0].shape[0]
-        F_dim   = self.hidden_size
 
-        # ── Step 1：计算各层矢量模长（旋转不变量）─────────────────────────
-        # v_i^(l) ∈ [N, 3, F]，沿空间维 dim=1 求范数 → n_i^(l) ∈ [N, F]
-        # 物理含义：各通道的局部电场/极化强度指标
-        norm_traj = []
-        for v_l in vector_traj:
-            # ||v||_2 沿 3D 空间维：sqrt(sum(v^2, dim=1) + eps)
-            n_l = torch.sqrt((v_l ** 2).sum(dim=1) + 1e-8)  # [N, F]
-            norm_traj.append(n_l)
-
-        # ── Step 2：构建旋转不变描述符并堆叠 ──────────────────────────────
-        # x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
-        # 堆叠所有层：[N, L, 2F]
-        x_list = []
-        for s_l, n_l in zip(scalar_traj, norm_traj):
-            x_l = torch.cat([s_l, n_l], dim=-1)  # [N, 2F]
-            x_list.append(x_l)
-        x_stack = torch.stack(x_list, dim=1)       # [N, L, 2F]
+        # ── Step 1 & 2：直接使用标量特征堆叠 ─────────────────────────────
+        # s_i^(l) ∈ R^F
+        # 堆叠所有层：[N, L, F]
+        s_stack = torch.stack(scalar_traj, dim=1)  # [N, L, F]
 
         # ── Step 3：多头注意力 logits ────────────────────────────────────
-        # 将 [N, L, 2F] reshape 为 [N*L, 2F]，通过 MLP → [N*L, H]
+        # 将 [N, L, F] reshape 为 [N*L, F]，通过 MLP → [N*L, H]
         logits = self.attn_mlp(
-            x_stack.reshape(N_total * L, -1)
+            s_stack.reshape(N_total * L, -1)
         ).reshape(N_total, L, H)                    # [N, L, H]
 
         # ── Step 4：沿层维度 Softmax 归一化 ──────────────────────────────
@@ -295,17 +279,129 @@ class MultiHeadJKNetAggregation(nn.Module):
 
         # ── Step 6：等变加权求和 ────────────────────────────────────────
         # 标量聚合：S_JK = Σ_l â^(l) ⊙ s^(l)
-        s_stack = torch.stack(scalar_traj, dim=1)     # [N, L, F]
         S_JK = (attn_expanded * s_stack).sum(dim=1)   # [N, F]
 
         # 矢量聚合：V_JK = Σ_l â^(l) ⊙ v^(l)
         # attn_expanded 需在空间维广播：[N, L, 1, F] × [N, L, 3, F] → sum(dim=1) → [N, 3, F]
-        # 关键 SE(3) 等变性保证：标量系数沿 3D 空间维度 (dim=2) 广播，
-        # 不引入任何方向偏好，纯粹的逐通道幅度调制
         v_stack = torch.stack(vector_traj, dim=1)     # [N, L, 3, F]
         V_JK = (attn_expanded[:, :, None, :] * v_stack).sum(dim=1)  # [N, 3, F]
 
         return S_JK, V_JK
+# class MultiHeadJKNetAggregation(nn.Module):
+#     """
+#     多头 Jumping Knowledge 等变层级注意力聚合（实施文档 §一）。
+
+#     相比原版 JKNetAggregation 的核心升级：
+#       ① 引入矢量模长特征（旋转不变量）参与注意力计算
+#       ② 多头机制：将 F 维特征通道分为 H 组，每组独立学习层级选择策略
+#          使得网络能对短程/长程不同尺度的信息进行解耦式深度选择
+
+#     数学流程：
+#       1. 计算矢量模长：n_i^(l) = ||v_i^(l)||_2 ∈ R^F（旋转不变）
+#       2. 构建旋转不变描述符：x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
+#       3. MLP 计算 H 个注意力 logits：e_i^(l) = MLP_attn(x_i^(l)) ∈ R^H
+#       4. 沿层维度 Softmax：a_{i,h}^(l) = softmax_l(e_{i,h}^(l))
+#       5. 权重复制展开到 F 维：每个头控制 D=F/H 个通道
+#       6. 等变加权求和：
+#          S_JK = Σ_l â_i^(l) ⊙ s_i^(l) ∈ R^F
+#          V_JK = Σ_l â_i^(l) ⊙ v_i^(l) ∈ R^{3×F}
+
+#     SE(3) 等变性保证：
+#       - 注意力权重仅来自旋转不变量（标量 + 矢量模长）
+#       - 矢量通道的加权求和使用逐通道标量系数，不引入方向偏置
+
+#     Args:
+#         num_layers  (int): PaiNN 层数 L
+#         hidden_size (int): 隐藏层通道数基数 F
+#         num_heads   (int): 注意力头数 H（需能整除 F）
+#     """
+
+#     def __init__(self, num_layers: int, hidden_size: int, num_heads: int = 4):
+#         super().__init__()
+#         self.num_layers  = num_layers
+#         self.hidden_size = hidden_size
+#         self.num_heads   = num_heads
+
+#         # 验证 F 能被 H 整除
+#         assert hidden_size % num_heads == 0, (
+#             f"hidden_size={hidden_size} 必须能被 num_heads={num_heads} 整除"
+#         )
+#         self.head_dim = hidden_size // num_heads  # D = F / H
+
+#         F_dim = hidden_size
+
+#         # ── 多头注意力 MLP ──────────────────────────────────────────────────
+#         # 输入：旋转不变描述符 x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
+#         # 输出：H 个注意力 logits ∈ R^H
+#         # 使用两层 MLP，中间层维度 F（足够的非线性容量）
+#         self.attn_mlp = nn.Sequential(
+#             nn.Linear(2 * F_dim, F_dim),
+#             nn.SiLU(),
+#             nn.Linear(F_dim, num_heads),
+#         )
+
+#     def forward(
+#         self,
+#         scalar_traj: List[torch.Tensor],  # L × [N_total, F]
+#         vector_traj: List[torch.Tensor],  # L × [N_total, 3, F]
+#     ) -> Tuple[torch.Tensor, torch.Tensor]:
+#         """
+#         Returns:
+#             S_JK: [N_total, F]    终态标量特征
+#             V_JK: [N_total, 3, F] 终态矢量特征
+#         """
+#         L       = self.num_layers
+#         H       = self.num_heads
+#         D       = self.head_dim
+#         N_total = scalar_traj[0].shape[0]
+#         F_dim   = self.hidden_size
+
+#         # ── Step 1：计算各层矢量模长（旋转不变量）─────────────────────────
+#         # v_i^(l) ∈ [N, 3, F]，沿空间维 dim=1 求范数 → n_i^(l) ∈ [N, F]
+#         # 物理含义：各通道的局部电场/极化强度指标
+#         norm_traj = []
+#         for v_l in vector_traj:
+#             # ||v||_2 沿 3D 空间维：sqrt(sum(v^2, dim=1) + eps)
+#             n_l = torch.sqrt((v_l ** 2).sum(dim=1) + 1e-8)  # [N, F]
+#             norm_traj.append(n_l)
+
+#         # ── Step 2：构建旋转不变描述符并堆叠 ──────────────────────────────
+#         # x_i^(l) = [s_i^(l) ‖ n_i^(l)] ∈ R^{2F}
+#         # 堆叠所有层：[N, L, 2F]
+#         x_list = []
+#         for s_l, n_l in zip(scalar_traj, norm_traj):
+#             x_l = torch.cat([s_l, n_l], dim=-1)  # [N, 2F]
+#             x_list.append(x_l)
+#         x_stack = torch.stack(x_list, dim=1)       # [N, L, 2F]
+
+#         # ── Step 3：多头注意力 logits ────────────────────────────────────
+#         # 将 [N, L, 2F] reshape 为 [N*L, 2F]，通过 MLP → [N*L, H]
+#         logits = self.attn_mlp(
+#             x_stack.reshape(N_total * L, -1)
+#         ).reshape(N_total, L, H)                    # [N, L, H]
+
+#         # ── Step 4：沿层维度 Softmax 归一化 ──────────────────────────────
+#         # 每个原子、每个头在 L 层上的权重之和为 1
+#         attn_weights = torch.softmax(logits, dim=1)  # [N, L, H]
+
+#         # ── Step 5：权重展开到 F 维（每个头复制 D 次）───────────────────
+#         # attn_weights: [N, L, H] → repeat_interleave → [N, L, F]
+#         # 每个头 h 控制 D=F/H 个连续的通道
+#         attn_expanded = attn_weights.repeat_interleave(D, dim=-1)  # [N, L, F]
+
+#         # ── Step 6：等变加权求和 ────────────────────────────────────────
+#         # 标量聚合：S_JK = Σ_l â^(l) ⊙ s^(l)
+#         s_stack = torch.stack(scalar_traj, dim=1)     # [N, L, F]
+#         S_JK = (attn_expanded * s_stack).sum(dim=1)   # [N, F]
+
+#         # 矢量聚合：V_JK = Σ_l â^(l) ⊙ v^(l)
+#         # attn_expanded 需在空间维广播：[N, L, 1, F] × [N, L, 3, F] → sum(dim=1) → [N, 3, F]
+#         # 关键 SE(3) 等变性保证：标量系数沿 3D 空间维度 (dim=2) 广播，
+#         # 不引入任何方向偏好，纯粹的逐通道幅度调制
+#         v_stack = torch.stack(vector_traj, dim=1)     # [N, L, 3, F]
+#         V_JK = (attn_expanded[:, :, None, :] * v_stack).sum(dim=1)  # [N, 3, F]
+
+#         return S_JK, V_JK
 
 
 # ==============================================================================
@@ -366,7 +462,8 @@ class ScalarGatedVectorRefinement(nn.Module):
         """
         # ── 生成门控系数 g ∈ [N, F]，值域 (0, 1) ────────────────────────
         g = self.gate_mlp(S_JK)              # [N, F]
-
+        # 【新增修复】：防止在 g 下溢为绝对 0.0，从而引发 downstream 的 sqrt(0) 梯度爆炸
+        g = torch.clamp(g, min=1e-5)
         # ── 矢量门控调制（SE(3) 等变）──────────────────────────────────
         # g: [N, F] → [N, 1, F]，沿空间维 dim=1 广播
         # V_JK: [N, 3, F]
@@ -535,12 +632,12 @@ class ContinuousFilterReadout(nn.Module):
 
         # ── (b) 矢量模长 n_i ∈ R^F ──────────────────────────────────────
         # V_JK: [N, 3, F]，沿 3D 空间维求范数
-        n_i = torch.sqrt((V_JK ** 2).sum(dim=1) + 1e-8)   # [N, F]
+        n_i = torch.sqrt((V_JK ** 2).sum(dim=1) + 1e-6)   # [N, F]
         n_e = n_i[atom_idx]                                 # [E, F]
 
         # ── (c) 方向性查询内积 q_pi ∈ R^F ─────────────────────────────────
         # 单位方向向量：r̂_pi = (r_p - r_i) / ||r_p - r_i||
-        dist_pi_safe = torch.sqrt((diff_pi ** 2).sum(dim=-1, keepdim=True) + 1e-8)
+        dist_pi_safe = torch.sqrt((diff_pi ** 2).sum(dim=-1, keepdim=True) + 1e-6)
         r_hat_pi = diff_pi / dist_pi_safe                   # [E, 3]
 
         # 方向查询内积：q_pi = <r̂_pi, V_JK,i>
@@ -911,6 +1008,7 @@ class IterativeProbeDecoder(nn.Module):
         # 与基线 DeepDFT 保持完全相同的读出结构：2 层线性 + SiLU
         # 输出视为 log(ρ)，与 LogMSELoss 直接对接
         self.readout_mlp = nn.Sequential(
+            nn.LayerNorm(F_dim),  # 加入 LayerNorm 规范化，稳定训练
             nn.Linear(F_dim, F_dim),
             nn.SiLU(),
             nn.Linear(F_dim, 1),
@@ -939,7 +1037,7 @@ class IterativeProbeDecoder(nn.Module):
         dtype  = S_a.dtype
 
         # ══════════════════════════════════════════════════════════════════════
-        # Step 1：构建探针-原子边（与 ContinuousFilterReadout 完全相同的展平逻辑）
+        # Step 1：构建探针-原子边
         # ══════════════════════════════════════════════════════════════════════
 
         # 展平 QM 原子坐标与探针坐标

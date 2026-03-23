@@ -3,7 +3,7 @@
 from typing import List
 import torch
 import numpy as np
-from src.charge3net.data.layer import pad_and_stack
+from src.data.layer import pad_and_stack
 
 
 def collate_list_of_dicts(list_of_dicts, pin_memory=False):

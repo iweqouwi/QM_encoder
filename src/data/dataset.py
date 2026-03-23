@@ -11,9 +11,9 @@ import torch
 from torch.utils.data import DataLoader, ConcatDataset
 from torch.utils.data.distributed import DistributedSampler
 
-from src.charge3net.data.collate import collate_list_of_dicts
-from src.charge3net.data.split import split_data
-from src.charge3net.data.graph_construction import GraphConstructor
+from src.data.collate import collate_list_of_dicts
+from src.data.split import split_data
+from src.data.graph_construction import GraphConstructor
 
 '''
     数据处理流水线（HDF5版）:
