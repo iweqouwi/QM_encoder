@@ -9,7 +9,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.tensorboard import SummaryWriter
 import numpy as np
 
-from .charge3net.models.densitymodel import  PaiNNQMEncoder
+from .charge3net.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
+from .charge3net.models.deepdft_painn import DeepDFTPainnModel
 from .utils import predictions as pred_utils
 
 class Trainer:
@@ -232,9 +233,14 @@ class Trainer:
 
 
     def _is_painn_qm_encoder(self) -> bool:
-        """判断当前模型是否为新的 PaiNNQMEncoder（DDP 包装后取 .module）。"""
+        """
+        判断当前模型是否使用分步 (atom_model / probe_model) 接口。
+        适用于：PaiNNSingleEncoder、PaiNNIterativeEncoder、DeepDFTPainnModel，
+        三者的 atom_model() 均返回 (scalar, vector) 形式的终态特征元组，
+        probe_model() 可复用这些缓存特征对不同子批次的探针执行读出。
+        """
         m = self.model.module if hasattr(self.model, "module") else self.model
-        return isinstance(m, PaiNNQMEncoder)
+        return isinstance(m, (PaiNNSingleEncoder, PaiNNIterativeEncoder, DeepDFTPainnModel))
 
     @torch.no_grad()
     def test(self, test_dl, cube_dir=None, max_predict_batch_probes=25000):
@@ -311,8 +317,12 @@ class Trainer:
                 for i, sub_batch in enumerate(pred_utils.split_batch(batch, max_predict_batch_probes)):
                     # ── 原子编码只需计算一次，后续子批复用 ──────────────
                     if atom_repr is None:
-                        # PaiNNQMEncoder: atom_model 返回 (S_JK, V_JK) tuple
-                        # E3nn QMEnvironmentEncoder: atom_model 返回 node_list
+                        # PaiNNSingleEncoder / PaiNNIterativeEncoder:
+                        #   atom_model() 返回 (S_a, V_a) tuple（终态静态特征）
+                        # DeepDFTPainnModel:
+                        #   atom_model() 返回 (scalar_list, vector_list)
+                        # E3nn QMEnvironmentEncoder:
+                        #   atom_model() 返回 node_list
                         atom_repr = self.model.module.atom_model(sub_batch)
 
                     if self._is_painn_qm_encoder():

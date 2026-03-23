@@ -4,9 +4,11 @@ QM/MM 量子环境编码器 — 预训练入口脚本（无 Hydra，传统实例
 设计目标：
   - 直接解析 YAML 配置，不依赖 Hydra/OmegaConf 魔法注入
   - 单机多卡 DDP（torch.multiprocessing.spawn）
-  - 支持两套模型后端，通过 YAML model.backend 字段切换：
-      "painn" → PaiNNQMEncoder   （densitymodel.py，轻量高效，推荐预训练）
-      "e3nn"  → QMEnvironmentEncoder（e3.py，高精度 E3 等变架构）
+  - 支持多套模型后端，通过 YAML model.backend 字段切换：
+      "painn_single"    → PaiNNSingleEncoder（单步 ContinuousFilter 读出）
+      "painn_iterative" → PaiNNIterativeEncoder（多层迭代精化解码器）
+      "e3nn"            → QMEnvironmentEncoder（高精度 E3 等变架构）
+      "deepdft_painn"   → DeepDFTPainnModel（DeepDFT 基线，无 MM 感知）
 """
 
 import os
@@ -27,8 +29,9 @@ from torch.distributed import init_process_group, destroy_process_group
 # ── 项目内部模块导入 ─────────────────────────────────────────────────────────
 from src.charge3net.data.graph_construction import GraphConstructor
 from src.charge3net.data.dataset import DensityDatamodule
-from src.charge3net.models.densitymodel import PaiNNQMEncoder
+from src.charge3net.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
 from src.charge3net.models.e3 import QMEnvironmentEncoder
+from src.charge3net.models.deepdft_painn import DeepDFTPainnModel
 from src.charge3net.models.loss import LogMSELoss
 from src.trainer import Trainer
 
@@ -49,20 +52,21 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
         torch.nn.Module: 已实例化的模型（尚未移至 GPU）
 
     Raises:
-        ValueError: backend 字段不在 {"painn", "e3nn"} 中时抛出
+        ValueError: backend 字段不在已知集合中时抛出
     """
     m = cfg["model"]
-    backend = m.get("backend", "painn").lower()
+    backend = m.get("backend", "painn_single").lower()
 
-    if backend == "painn":
-        # ── PaiNNQMEncoder（新架构，densitymodel.py §2–§5）──────────────────
-        p = m["painn"]
+    if backend == "painn_single":
+        # ── PaiNNSingleEncoder（单步 ContinuousFilter 读出，原名 PaiNNQMEncoder）──
+        # YAML 配置节点键名：painn_single
+        p = m["painn_single"]
 
-        # distance_embedding_size / D_rbf 支持 null（由模型内部自动推导）
+        # distance_embedding_size / D_rbf 支持 null（由模型内部自动推导为 F//2）
         dist_emb = p.get("distance_embedding_size") or None
         d_rbf    = p.get("D_rbf") or None
 
-        model = PaiNNQMEncoder(
+        model = PaiNNSingleEncoder(
             num_interactions        = p["num_interactions"],
             hidden_size             = p["hidden_size"],
             cutoff                  = cutoff,
@@ -70,6 +74,27 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
             D_rbf                   = d_rbf,
             num_heads               = p.get("num_heads", 4),
             mm_eps                  = p.get("mm_eps", 1e-8),
+        )
+
+    elif backend == "painn_iterative":
+        # ── PaiNNIterativeEncoder（多层迭代精化解码器版本）───────────────────
+        # 编码器阶段与 PaiNNSingleEncoder 相同（MMPhysics + PaiNN + JK + 门控提纯），
+        # 解码器改用 IterativeProbeDecoder（探针从零出发多轮向静态原子特征学习）
+        # YAML 配置节点键名：painn_iterative
+        p = m.get("painn_iterative", {})
+
+        # distance_embedding_size 支持 null → 自动设为 hidden_size // 2
+        dist_emb = p.get("distance_embedding_size") or None
+
+        model = PaiNNIterativeEncoder(
+            num_interactions        = p.get("num_interactions", 3),
+            num_decoder_layers      = p.get("num_decoder_layers") or None,
+            hidden_size             = p.get("hidden_size", 128),
+            cutoff                  = cutoff,
+            distance_embedding_size = dist_emb,
+            num_heads               = p.get("num_heads", 4),
+            mm_eps                  = p.get("mm_eps", 1e-8),
+            output_bias_init        = p.get("output_bias_init", -6.10),
         )
 
     elif backend == "e3nn":
@@ -87,10 +112,24 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
         # E3nn 同样需要偏置初始化, 批判使用这个，这个是根据训练数据统计得到的玄学值，能显著提升训练初期的稳定性和收敛速度
         _init_output_bias(model, -6.10)
 
+    elif backend == "deepdft_painn":
+        # ── DeepDFT PaiNN 基线（含 MM 静电场注入，与 PaiNNSingleEncoder 输入对齐）──
+        p = m.get("deepdft_painn", {})
+        dist_emb = p.get("distance_embedding_size") or None
+        model = DeepDFTPainnModel(
+            num_interactions        = p.get("num_interactions", 3),
+            hidden_size             = p.get("hidden_size", 128),
+            cutoff                  = cutoff,
+            distance_embedding_size = dist_emb,
+            output_bias_init        = p.get("output_bias_init", -6.10),
+            mm_eps                  = p.get("mm_eps", 1e-8),
+        )
+
     else:
         raise ValueError(
             f"未知的模型后端 backend='{backend}'，"
-            f"请在 YAML 中将 model.backend 设为 'painn' 或 'e3nn'。"
+            f"请在 YAML 中将 model.backend 设为 "
+            f"'painn_single'、'painn_iterative'、'e3nn' 或 'deepdft_painn'。"
         )
 
     return model
@@ -193,7 +232,7 @@ def train_worker(rank: int, cfg: dict, env: dict):
     model = build_model(cfg, cutoff=cfg["graph"]["cutoff"])
 
     if global_rank == 0:
-        backend = cfg["model"].get("backend", "painn").lower()
+        backend = cfg["model"].get("backend", "painn_single").lower()
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(
             f"模型后端：{backend.upper()}  |  "
@@ -307,7 +346,7 @@ def main():
     os.environ["MASTER_PORT"] = env["master_port"]
     os.environ["WORLD_SIZE"]  = str(env["world_size"])
 
-    backend = cfg["model"].get("backend", "painn").upper()
+    backend = cfg["model"].get("backend", "painn_single").upper()
     print(f"配置文件：{args.config}")
     print(f"数据路径：{cfg['data']['data_root']}")
     print(f"GPU 数量：{cfg['nprocs']} × 本机 (world_size={env['world_size']})")

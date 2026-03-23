@@ -64,12 +64,13 @@ graph:
 # =============================================================================
 model:
   # ── 后端选择 ─────────────────────────────────────────────────────────────
-  # "painn" → PaiNNQMEncoder（densitymodel.py，推荐用于预训练）
-  # "e3nn"  → QMEnvironmentEncoder（e3.py，高精度但显存占用更大）
-  backend: "painn"
+  # "painn_single"    → PaiNNSingleEncoder（单步 ContinuousFilter 读出）
+  # "painn_iterative" → PaiNNIterativeEncoder（多层迭代精化解码器）
+  # "e3nn"            → QMEnvironmentEncoder（高精度 E3 等变架构）
+  backend: "painn_single"
 
-  # ── PaiNN 后端专属参数（backend: "painn" 时生效）──────────────────────────
-  painn:
+  # ── PaiNNSingleEncoder 专属参数（backend: "painn_single" 时生效）───────────
+  painn_single:
     # 消息传递层数 L；同时决定 JK-Net 融合的层数
     # L=3：感受野覆盖 ~3×cutoff=12Å，足以捕获局部量子化学环境
     num_interactions: 3

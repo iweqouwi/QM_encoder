@@ -8,12 +8,13 @@ PaiNN 量子感知编码器 (PaiNN Quantum-Aware Encoder) — 深度升级版
 
 深度升级内容：
 
-  §2  MMPhysicsField                  — 实时计算 QM 原子处的 MM 静电势与电场（不变）
+  （MMPhysicsField / polynomial_envelope / cum_offset 已迁移至 data/layer.py）
   §3  PaiNNAtomEncoder                — PaiNN 消息传递编码器，输出各层标量/矢量轨迹（不变）
   §4  MultiHeadJKNetAggregation       — 多头层级注意力聚合 + 矢量模长描述符
   §4b ScalarGatedVectorRefinement     — 标量门控矢量特征提纯层
   §5  ContinuousFilterReadout         — 连续滤波器调制读出网络（含 LayerNorm）
-  ──  PaiNNQMEncoder                  — 顶层容器
+  ──  PaiNNSingleEncoder              — 顶层容器（单步 ContinuousFilter 读出）
+  ──  PaiNNIterativeEncoder           — 顶层容器（多层迭代精化解码器）
 
 设计约束：
   - 完全弃用周期性边界条件 (PBC)，采用孤立体系距离计算
@@ -24,7 +25,6 @@ PaiNN 量子感知编码器 (PaiNN Quantum-Aware Encoder) — 深度升级版
 
 from typing import List, Dict, Optional, Tuple
 
-import math
 import ase
 import torch
 import torch.nn as nn
@@ -37,165 +37,11 @@ from src.charge3net.data.layer import (
     pad_and_stack,
     unpad_and_cat,
     ShiftedSoftplus,
+    # ── 迁移至 layer.py 的共享工具（painn.py / deepdft_painn.py 共用）──────
+    cum_offset,          # 批次内累积偏移量（局部索引 → 全局索引）
+    polynomial_envelope, # DimeNet 多项式平滑截断包络（p=5）
+    MMPhysicsField,      # QM/MM Coulomb 电势/电场计算（含 NaN 防护）
 )
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 常量：玻尔兹曼单位制下的库仑常数 (e²/(4πε₀) in eV·Å)
-# 在 QM/MM 计算中常用原子单位 (a.u.)，此处保持与上游 MM 力场一致的 SI 缩放
-# 若 mm_charges 的单位为基本电荷 e，坐标单位为 Å，则 ke 的值为 14.3996 eV·Å/e²
-# ──────────────────────────────────────────────────────────────────────────────
-_KE = 14.3996  # 库仑常数 ke (eV·Å/e²)
-
-
-# ==============================================================================
-# §四  多项式平滑截断包络函数 (Polynomial Envelope, p=5)
-# ==============================================================================
-
-def polynomial_envelope(distance: torch.Tensor, cutoff: float, p: int = 5) -> torch.Tensor:
-    """
-    DimeNet 风格的多项式平滑截断包络函数，替代 cosine 截断。
-
-    物理动机：
-      保证密度场在截断边界 r_cut 处的值及一阶/二阶导数均平滑过渡至 0，
-      避免引入不连续的物理力（梯度），提升训练稳定性。
-
-    数学定义（p=5）：
-      x = d / r_cut（归一化距离）
-      当 x >= 1 时：C(d) = 0
-      当 x <  1 时：
-          C(d) = 1 - (p+1)(p+2)/2 · x^p + p(p+2) · x^(p+1) - p(p+1)/2 · x^(p+2)
-      代入 p=5：
-          C(d) = 1 - 21·x^5 + 35·x^6 - 15·x^7
-
-    性质验证：
-      C(0)     = 1         → 在原子位置处完整保留贡献
-      C(r_cut) = 0         → 在截断边界处贡献归零
-      C'(r_cut)= 0         → 一阶导数连续（无力的不连续跳变）
-      C''(r_cut)= 0        → 二阶导数连续（无力的梯度不连续跳变）
-
-    Args:
-        distance: [E, 1] 或 [E] 标量距离
-        cutoff:   截断半径 r_cut (Å)
-        p:        多项式阶数，默认 5
-
-    Returns:
-        C(d): 与 distance 同形状的截断权重
-    """
-    # 归一化距离 x = d / r_cut
-    x = distance / cutoff
-
-    # 计算多项式系数（p=5 时: c1=21, c2=35, c3=15）
-    c1 = (p + 1) * (p + 2) / 2.0   # 21
-    c2 = p * (p + 2)                # 35
-    c3 = p * (p + 1) / 2.0         # 15
-
-    # 多项式包络：1 - c1·x^p + c2·x^(p+1) - c3·x^(p+2)
-    envelope = 1.0 - c1 * x.pow(p) + c2 * x.pow(p + 1) - c3 * x.pow(p + 2)
-
-    # 超出截断半径的位置归零
-    envelope = torch.where(
-        distance < cutoff,
-        envelope,
-        torch.zeros_like(envelope),
-    )
-
-    return envelope
-
-
-# ==============================================================================
-# §2  MM 静电物理场计算模块（不变）
-# ==============================================================================
-
-class MMPhysicsField(nn.Module):
-    """
-    实时计算 QM 区域各原子处的 MM 静电环境特征（§2 物理场衍生）。
-
-    对于任意 QM 原子 i（坐标 r_i），遍历所有 MM 原子 j（坐标 r_j，点电荷 q_j），
-    按库仑定律求和：
-
-        电势 (l=0 标量):
-            V_i = Σ_{j∈MM}  ke·q_j / ||r_i - r_j||
-
-        电场 (l=1 矢量):
-            E_i = Σ_{j∈MM}  ke·q_j · (r_i - r_j) / ||r_i - r_j||³
-
-    实现方式：通过 Tensor Broadcasting 在批次维度上广播，避免显式循环。
-    使用 mm_mask（由 num_mm_atoms 生成）屏蔽批次内的 padding 位置。
-
-    Args:
-        eps (float): 数值稳定小量，防止距离为零时的除零错误，默认 1e-8。
-    """
-
-    def __init__(self, eps: float = 1e-8):
-        super().__init__()
-        self.eps = eps
-
-    def forward(
-        self,
-        qm_positions: torch.Tensor,   # [N_total, 3]  批次内所有 QM 原子坐标（已展平）
-        mm_positions: torch.Tensor,   # [B, M_max, 3] MM 原子坐标（含 padding）
-        mm_charges: torch.Tensor,     # [B, M_max]    MM 原子点电荷（含 padding）
-        num_nodes: torch.Tensor,      # [B]           每个样本的 QM 原子数
-        num_mm_atoms: torch.Tensor,   # [B]           每个样本的真实 MM 原子数
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Returns:
-            V_flat: [N_total, 1]    每个 QM 原子处的电势（标量）
-            E_flat: [N_total, 3]    每个 QM 原子处的电场矢量
-        """
-        device = qm_positions.device
-        dtype  = qm_positions.dtype
-        B      = mm_positions.shape[0]   # 批次大小
-        M_max  = mm_positions.shape[1]   # 批次内最大 MM 原子数（含 padding）
-
-        # ── 构建 MM padding 掩码 ──────────────────────────────────────────────
-        mm_idx  = torch.arange(M_max, device=device).unsqueeze(0)  # [1, M_max]
-        mm_mask = (mm_idx < num_mm_atoms.unsqueeze(1)).to(dtype)    # [B, M_max]
-
-        # ── 对每个样本分别计算，然后拼接 ──────────────────────────────────────
-        V_list, E_list = [], []
-        qm_split = torch.split(qm_positions, num_nodes.tolist(), dim=0)
-
-        for b in range(B):
-            r_i = qm_split[b]                                    # [N_b, 3]
-            M_b = num_mm_atoms[b].item()
-            r_j = mm_positions[b, :M_b]                          # [M_b, 3]
-            q_j = mm_charges[b, :M_b]                            # [M_b]
-
-            if M_b == 0:
-                N_b = r_i.shape[0]
-                V_list.append(torch.zeros(N_b, 1, device=device, dtype=dtype))
-                E_list.append(torch.zeros(N_b, 3, device=device, dtype=dtype))
-                continue
-
-            # ── Broadcasting 计算位移矩阵 ──────────────────────────────────
-            diff_ij = r_i[:, None, :] - r_j[None, :, :]          # [N_b, M_b, 3]
-            dist_ij = torch.linalg.norm(diff_ij, dim=-1)          # [N_b, M_b]
-            dist_safe = dist_ij + self.eps                         # 防除零
-
-            # ── 电势 V_i = Σ_j  ke·q_j / ||r_i - r_j|| ──────────────────
-            V_contrib = _KE * q_j[None, :] / dist_safe            # [N_b, M_b]
-            V_i = V_contrib.sum(dim=1, keepdim=True)               # [N_b, 1]
-            # 【NaN 防护】限幅电势：大型蛋白 MM 环境电势可达数百至数千 eV。
-            # 若不限幅，极端带电体系会使初始标量特征极大，经 6 层 PaiNN
-            # 放大后触发 float32 溢出 → 0*∞ = NaN。
-            # 1000 eV 覆盖 99.9% 真实蛋白复合物，不影响正常训练。
-            V_i = torch.clamp(V_i, min=-1000.0, max=1000.0)
-
-            # ── 电场 E_i = Σ_j  ke·q_j·(r_i - r_j) / ||r_i - r_j||³ ────
-            E_contrib = (
-                _KE * q_j[None, :, None] * diff_ij
-                / (dist_safe ** 3).unsqueeze(-1)
-            )                                                       # [N_b, M_b, 3]
-            E_contrib = torch.clamp(E_contrib, min=-100.0, max=100.0)
-            E_i = E_contrib.sum(dim=1)                             # [N_b, 3]
-
-            V_list.append(V_i)
-            E_list.append(E_i)
-
-        V_flat = torch.cat(V_list, dim=0)   # [N_total, 1]
-        E_flat = torch.cat(E_list, dim=0)   # [N_total, 3]
-        return V_flat, E_flat
 
 
 # ==============================================================================
@@ -282,14 +128,8 @@ class PaiNNAtomEncoder(nn.Module):
             input_dict["num_atom_edges"]
         )
 
-        edge_offset = torch.cumsum(
-            torch.cat([
-                torch.zeros(1, device=input_dict["num_nodes"].device, dtype=torch.long),
-                input_dict["num_nodes"][:-1],
-            ]),
-            dim=0,
-        )
-        edge_offset = edge_offset[:, None, None]
+        # cum_offset: [B] → 局部原子索引转全局，[:, None, None] 广播到边维度
+        edge_offset = cum_offset(input_dict["num_nodes"])[:, None, None]
         edges = input_dict["atom_edges"] + edge_offset
         edges = unpad_and_cat(edges, input_dict["num_atom_edges"])
 
@@ -652,22 +492,9 @@ class ContinuousFilterReadout(nn.Module):
             input_dict["probe_xyz"], input_dict["num_probes"]
         )   # [P_total, 3]
 
-        # ── 构建探针边偏移 ────────────────────────────────────────────────
-        atom_offset = torch.cumsum(
-            torch.cat([
-                torch.zeros(1, device=device, dtype=torch.long),
-                input_dict["num_nodes"][:-1],
-            ]),
-            dim=0,
-        )   # [B]
-
-        probe_offset = torch.cumsum(
-            torch.cat([
-                torch.zeros(1, device=device, dtype=torch.long),
-                input_dict["num_probes"][:-1],
-            ]),
-            dim=0,
-        )   # [B]
+        # ── 构建探针边偏移（用 cum_offset 代替内联 cumsum）─────────────────
+        atom_offset  = cum_offset(input_dict["num_nodes"])    # [B]
+        probe_offset = cum_offset(input_dict["num_probes"])   # [B]
 
         combined_offset = torch.stack(
             [atom_offset, probe_offset], dim=1
@@ -789,17 +616,25 @@ class ContinuousFilterReadout(nn.Module):
 
 
 # ==============================================================================
-# 顶层容器：PaiNN 量子感知密度模型（深度升级版）
+# 顶层容器 A：PaiNN 单步读出编码器（原 PaiNNQMEncoder，重命名为 PaiNNSingleEncoder）
+# 对应 backend="painn_single"
 # ==============================================================================
 
-class PaiNNQMEncoder(nn.Module):
+class PaiNNSingleEncoder(nn.Module):
     """
-    PaiNN 量子感知编码器顶层容器（深度升级版）。
+    PaiNN 量子感知编码器顶层容器 —— 单步 ContinuousFilter 读出版本。
+
+    （原名 PaiNNQMEncoder，重命名以与 PaiNNIterativeEncoder 区分）
 
     整合全部子模块，完成从 QM/MM 输入到探针密度预测的完整前向传播，
     并通过 `get_jk_features()` 将 JK 终态特征作为 API 暴露给下游 SBDD 模型。
 
-    升级版子模块：
+    流程：
+        MMPhysicsField → PaiNNAtomEncoder (L层) →
+        MultiHeadJKNetAggregation → ScalarGatedVectorRefinement →
+        ContinuousFilterReadout (单步，带 LayerNorm + 连续滤波器)
+
+    子模块：
         mm_physics       — §2   MMPhysicsField（不变）
         atom_encoder     — §3   PaiNNAtomEncoder（不变）
         jk_aggregator    — §一  MultiHeadJKNetAggregation（多头 + 矢量模长）
@@ -995,3 +830,438 @@ class PaiNNQMEncoder(nn.Module):
         命名与旧 PainnDensityModel.probe_model 对齐，方便 Trainer 复用。
         """
         return self.readout(input_dict, S_JK, V_JK)
+
+
+# ==============================================================================
+# §五  迭代精化探针解码器 (Iterative Probe Decoder)
+# ==============================================================================
+
+class IterativeProbeDecoder(nn.Module):
+    """
+    多层迭代精化探针解码器。
+
+    【设计动机】
+    PaiNNSingleEncoder 中的 ContinuousFilterReadout 只有一步读出：
+    探针拿到原子的聚合信息后，直接通过 MLP 输出密度，没有在空间中
+    迭代演化和自我修正的机会。
+
+    本模块改用"多层迭代"策略：探针隐状态从全零出发，反复向静态原子
+    特征（S_a, V_a）索要信息，每一步都能利用上一步积累的上下文对
+    探针状态进行修正，最终隐状态再经 MLP 读出密度。
+
+    【与基线 DeepDFTProbeReadout 的关键区别】
+    基线 (DeepDFT):   每层 l 使用不同的 atom_scalar[l], atom_vector[l]
+                       → 编码器每层轨迹一一对应解码器每层
+    本模块 (迭代解码): 所有解码层共享同一对静态特征 (S_a, V_a)
+                       S_a / V_a 来自 JK 聚合后的唯一终态
+                       → 编码器与解码器层数解耦，可独立调节
+
+    【前向传播流程】
+    1. 构建探针-原子边（展平 + 批次偏移，与 ContinuousFilterReadout 一致）
+    2. 计算探针-原子距离 dist_pi 及方向向量 diff_pi
+    3. sinc RBF 展开距离 → edge_state
+    4. 初始化探针状态：probe_scalar = 0, probe_vector = 0
+    5. 迭代 num_decoder_layers 次：
+         probe_scalar, probe_vector =
+             PaiNNInteractionOneWay(S_a, V_a → probe_scalar, probe_vector)
+         probe_scalar, probe_vector =
+             PaiNNUpdate(probe_scalar, probe_vector)
+       （每次迭代都向同一静态 S_a, V_a 索要信息）
+    6. readout_mlp(probe_scalar) → squeeze → pad_and_stack → [B, P_max]
+
+    Args:
+        num_decoder_layers      (int):   解码迭代层数（建议与编码器层数相同）
+        hidden_size             (int):   隐藏层通道数基数 F
+        cutoff                  (float): 探针-原子截断半径（Å）
+        distance_embedding_size (int):   sinc RBF 展开维度（须与编码器一致）
+        output_bias_init        (float): 最终 Linear 层 bias 初始化值（log 密度均值）
+    """
+
+    def __init__(
+        self,
+        num_decoder_layers:     int,
+        hidden_size:            int,
+        cutoff:                 float,
+        distance_embedding_size: int,
+        output_bias_init:       float = -6.10,
+    ):
+        super().__init__()
+        self.num_decoder_layers      = num_decoder_layers
+        self.hidden_size             = hidden_size
+        self.cutoff                  = cutoff
+        self.distance_embedding_size = distance_embedding_size
+        F_dim = hidden_size
+
+        # ── 单向消息传递层：原子 → 探针（复用 layer.py 的 PaiNNInteractionOneWay）──
+        # 每层独立参数，允许网络在不同迭代轮次学习不同的信息提取策略
+        # edge_size 对应 sinc RBF 展开维度
+        self.message_layers = nn.ModuleList([
+            layer.PaiNNInteractionOneWay(F_dim, distance_embedding_size, cutoff)
+            for _ in range(num_decoder_layers)
+        ])
+
+        # ── 探针自更新层（复用 layer.py 的 PaiNNUpdate）──────────────────────────
+        # 每次消息传递后对探针的标量/矢量特征做交叉更新
+        self.update_layers = nn.ModuleList([
+            layer.PaiNNUpdate(F_dim)
+            for _ in range(num_decoder_layers)
+        ])
+
+        # ── 读出 MLP：最终探针标量特征 → 对数密度 ──────────────────────────────
+        # 与基线 DeepDFT 保持完全相同的读出结构：2 层线性 + SiLU
+        # 输出视为 log(ρ)，与 LogMSELoss 直接对接
+        self.readout_mlp = nn.Sequential(
+            nn.Linear(F_dim, F_dim),
+            nn.SiLU(),
+            nn.Linear(F_dim, 1),
+        )
+
+        # 将最终层 bias 初始化为对数密度经验中位数，加速早期收敛
+        # log(ρ_median) ≈ log(2.23e-3) ≈ -6.10
+        nn.init.constant_(self.readout_mlp[-1].bias, output_bias_init)
+
+    def forward(
+        self,
+        input_dict: Dict[str, torch.Tensor],
+        S_a: torch.Tensor,   # [N_total, F]    JK 聚合 + 门控提纯后的静态原子标量特征
+        V_a: torch.Tensor,   # [N_total, 3, F] JK 聚合 + 门控提纯后的静态原子矢量特征
+    ) -> torch.Tensor:
+        """
+        Args:
+            input_dict: 完整图字典（同 PaiNNSingleEncoder.forward 的输入）
+            S_a:        [N_total, F]    来自 _encode_atoms() 的终态标量特征
+            V_a:        [N_total, 3, F] 来自 _encode_atoms() 的终态矢量特征
+
+        Returns:
+            probe_output: [B, P_max]  每个探针处的预测 log(ρ)
+        """
+        device = S_a.device
+        dtype  = S_a.dtype
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 1：构建探针-原子边（与 ContinuousFilterReadout 完全相同的展平逻辑）
+        # ══════════════════════════════════════════════════════════════════════
+
+        # 展平 QM 原子坐标与探针坐标
+        atom_xyz  = unpad_and_cat(input_dict["atom_xyz"],  input_dict["num_nodes"])   # [N_total, 3]
+        probe_xyz = unpad_and_cat(input_dict["probe_xyz"], input_dict["num_probes"])  # [P_total, 3]
+
+        # 计算批次内原子/探针的累积偏移量（用 cum_offset 代替内联 cumsum）
+        # atom_offset[b]  = sum(num_nodes[0:b])
+        # probe_offset[b] = sum(num_probes[0:b])
+        atom_offset  = cum_offset(input_dict["num_nodes"])    # [B]
+        probe_offset = cum_offset(input_dict["num_probes"])   # [B]
+
+        # probe_edges 中 col0=原子局部索引，col1=探针局部索引
+        # 加上对应样本的全局偏移量，转换为展平后的全局索引
+        combined_offset = torch.stack(
+            [atom_offset, probe_offset], dim=1
+        )[:, None, :]   # [B, 1, 2]
+
+        probe_edges = unpad_and_cat(
+            input_dict["probe_edges"] + combined_offset,
+            input_dict["num_probe_edges"],
+        )   # [E_probe_total, 2]，col0=全局原子索引，col1=全局探针索引
+
+        probe_edges_displacement = unpad_and_cat(
+            input_dict["probe_edges_displacement"],
+            input_dict["num_probe_edges"],
+        )   # [E_probe_total, 3]
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 2：计算探针-原子距离 + sinc RBF 展开
+        # ══════════════════════════════════════════════════════════════════════
+
+        # dist_pi: [E, 1]  各条边的标量距离
+        # diff_pi: [E, 3]  各条边的位移向量（原子 → 探针）
+        dist_pi, diff_pi = layer.calc_distance_to_probe(
+            atom_xyz,
+            probe_xyz,
+            input_dict["cell"],
+            probe_edges,
+            probe_edges_displacement,
+            input_dict["num_probe_edges"],
+            return_diff=True,
+        )
+
+        # sinc RBF 展开：将标量距离映射到 distance_embedding_size 维向量
+        # 格式要求：[(n_sinc, cutoff)] 列表
+        edge_state = sinc_expansion(
+            dist_pi,
+            [(self.distance_embedding_size, self.cutoff)]
+        )   # [E, distance_embedding_size]
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 3：初始化探针隐状态（全零）
+        # 探针没有先验身份信息，从零出发向原子学习
+        # ══════════════════════════════════════════════════════════════════════
+        P_total = int(input_dict["num_probes"].sum().item())
+
+        probe_scalar = torch.zeros(
+            (P_total, self.hidden_size),
+            device=device, dtype=dtype,
+        )   # [P_total, F]
+
+        probe_vector = torch.zeros(
+            (P_total, 3, self.hidden_size),
+            device=device, dtype=dtype,
+        )   # [P_total, 3, F]
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 4：多层迭代精化（每层均向同一静态 S_a, V_a 索要信息）
+        #
+        # 与基线 DeepDFT 的对比：
+        #   DeepDFT:  zip(message_layers, atom_scalar_list, atom_vector_list)
+        #             → 每层用不同的原子特征（编码器各层轨迹）
+        #   本模块:   zip(message_layers, update_layers)
+        #             → 每层都用同一对 (S_a, V_a)（JK 聚合后的唯一终态）
+        # ══════════════════════════════════════════════════════════════════════
+        for msg_layer, upd_layer in zip(self.message_layers, self.update_layers):
+            # 单向消息：从原子 (S_a, V_a) 流向探针 (probe_scalar, probe_vector)
+            # 原子特征在迭代中保持不变（静态），只有探针状态在更新
+            probe_scalar, probe_vector = msg_layer(
+                S_a,           # sender scalar  [N_total, F]  （静态，不变）
+                V_a,           # sender vector  [N_total, 3, F]（静态，不变）
+                probe_scalar,  # receiver scalar [P_total, F]  （每轮更新）
+                probe_vector,  # receiver vector [P_total, 3, F]（每轮更新）
+                edge_state,    # RBF edge feat  [E, D_rbf]
+                diff_pi,       # edge direction [E, 3]
+                dist_pi,       # edge distance  [E, 1]
+                probe_edges,   # edge indices   [E, 2]
+            )
+
+            # 探针自更新：标量-矢量交叉更新（不涉及原子特征）
+            probe_scalar, probe_vector = upd_layer(probe_scalar, probe_vector)
+
+        # ══════════════════════════════════════════════════════════════════════
+        # Step 5：读出 → re-stack 为批次格式
+        # ══════════════════════════════════════════════════════════════════════
+        # readout_mlp 输出 [P_total, 1]，squeeze 为 [P_total]
+        probe_flat = self.readout_mlp(probe_scalar).squeeze(1)   # [P_total]
+
+        # 将展平的探针输出重新 pad & stack 为 [B, P_max]（含 padding 位置）
+        probe_output = pad_and_stack(
+            torch.split(
+                probe_flat,
+                input_dict["num_probes"].tolist(),
+                dim=0,
+            )
+        )   # [B, P_max]
+
+        return probe_output
+
+
+# ==============================================================================
+# 顶层容器 B：PaiNN 迭代解码编码器
+# 对应 backend="painn_iterative"
+# ==============================================================================
+
+class PaiNNIterativeEncoder(nn.Module):
+    """
+    PaiNN 量子感知编码器顶层容器 —— 多层迭代精化解码器版本。
+
+    【与 PaiNNSingleEncoder 的关系】
+    编码器阶段完全相同：
+        MMPhysicsField → PaiNNAtomEncoder (L层) →
+        MultiHeadJKNetAggregation → ScalarGatedVectorRefinement
+        → 输出唯一的静态特征对 (S_a, V_a)
+
+    解码器阶段不同：
+        PaiNNSingleEncoder: ContinuousFilterReadout（单步，带连续滤波器）
+        PaiNNIterativeEncoder: IterativeProbeDecoder（多层迭代精化）
+
+    【改进动机】
+    ContinuousFilterReadout 中探针拿到原子信息后直接一步输出密度，
+    没有迭代演化的机会。IterativeProbeDecoder 让探针从零出发，
+    经过多轮"问询 → 更新"循环后再读出密度，表达能力更强。
+
+    【超参数设计（控制变量）】
+    - 与 DeepDFT 基线对齐：hidden_size=128, cutoff=3.0, num_interactions=3
+    - 解码器层数 num_decoder_layers 默认等于 num_interactions（独立可调）
+    - distance_embedding_size 默认为 hidden_size // 2 = 64
+
+    子模块：
+        mm_physics       — MMPhysicsField
+        atom_encoder     — PaiNNAtomEncoder（L层）
+        jk_aggregator    — MultiHeadJKNetAggregation（多头 JK 聚合）
+        vector_refiner   — ScalarGatedVectorRefinement（门控提纯）
+        probe_decoder    — IterativeProbeDecoder（多层迭代读出） ← 新增
+
+    Args:
+        num_interactions        (int):   编码器 PaiNN 层数 L（默认 3）
+        num_decoder_layers      (int):   解码器迭代层数（默认等于 num_interactions）
+        hidden_size             (int):   隐藏层通道数基数 F（默认 128）
+        cutoff                  (float): QM-QM / 探针-原子截断半径（Å，默认 3.0）
+        distance_embedding_size (int|None): sinc RBF 展开维度，None → hidden_size // 2
+        num_heads               (int):   JK-Net 注意力头数 H（默认 4）
+        mm_eps                  (float): MM 物理场计算数值稳定小量
+        output_bias_init        (float): 最终 Linear 层 bias 初始化值
+    """
+
+    def __init__(
+        self,
+        num_interactions:        int   = 3,
+        num_decoder_layers:      int   = None,   # None → 自动等于 num_interactions
+        hidden_size:             int   = 128,
+        cutoff:                  float = 3.0,
+        distance_embedding_size: Optional[int] = None,
+        num_heads:               int   = 4,
+        mm_eps:                  float = 1e-8,
+        output_bias_init:        float = -6.10,
+    ):
+        super().__init__()
+        self.num_interactions = num_interactions
+        self.hidden_size      = hidden_size
+        self.cutoff           = cutoff
+
+        F_dim     = hidden_size
+        _dist_emb = distance_embedding_size if distance_embedding_size is not None else F_dim // 2
+        # 解码器层数默认与编码器层数相同，也可独立设定
+        _num_dec  = num_decoder_layers if num_decoder_layers is not None else num_interactions
+
+        self.distance_embedding_size = _dist_emb
+        self.num_decoder_layers      = _num_dec
+
+        # ── MM 静电物理场 ─────────────────────────────────────────────────────
+        self.mm_physics = MMPhysicsField(eps=mm_eps)
+
+        # ── PaiNN 原子编码器（L 层双向消息传递 + MM 场注入）─────────────────
+        self.atom_encoder = PaiNNAtomEncoder(
+            num_interactions        = num_interactions,
+            hidden_size             = F_dim,
+            cutoff                  = cutoff,
+            distance_embedding_size = _dist_emb,
+        )
+
+        # ── 多头 JK-Net 聚合（L 层轨迹 → 唯一终态 S_JK, V_JK）──────────────
+        self.jk_aggregator = MultiHeadJKNetAggregation(
+            num_layers  = num_interactions,
+            hidden_size = F_dim,
+            num_heads   = num_heads,
+        )
+
+        # ── 标量门控矢量提纯（S_JK, V_JK → S_a, V_a）───────────────────────
+        self.vector_refiner = ScalarGatedVectorRefinement(
+            hidden_size = F_dim,
+        )
+
+        # ── 迭代精化探针解码器（替代 ContinuousFilterReadout）────────────────
+        # 使用与编码器相同的 distance_embedding_size，保持 RBF 展开维度一致
+        self.probe_decoder = IterativeProbeDecoder(
+            num_decoder_layers      = _num_dec,
+            hidden_size             = F_dim,
+            cutoff                  = cutoff,
+            distance_embedding_size = _dist_emb,
+            output_bias_init        = output_bias_init,
+        )
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 内部辅助：编码器阶段（与 PaiNNSingleEncoder._encode_atoms 完全一致）
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _encode_atoms(
+        self, input_dict: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        执行 MM 物理场 + PaiNN 编码 + JK 聚合 + 门控提纯，返回唯一终态特征对。
+
+        Returns:
+            S_a: [N_total, F]    终态标量特征（旋转不变）
+            V_a: [N_total, 3, F] 门控提纯后的等变矢量特征
+        """
+        # 展平 QM 原子坐标（供 MMPhysicsField 使用）
+        atom_xyz_flat = unpad_and_cat(
+            input_dict["atom_xyz"], input_dict["num_nodes"]
+        )
+
+        # §2：计算各 QM 原子处的 MM 静电势（标量）与电场（矢量）
+        V_flat, E_flat = self.mm_physics(
+            qm_positions = atom_xyz_flat,
+            mm_positions = input_dict["mm_positions"],
+            mm_charges   = input_dict["mm_charges"],
+            num_nodes    = input_dict["num_nodes"],
+            num_mm_atoms = input_dict["num_mm_atoms"],
+        )
+
+        # 调试用：保存当前 batch 物理场状态，供 Trainer 发现 NaN 时检查
+        self._debug_V_flat = V_flat.detach()
+        self._debug_E_flat = E_flat.detach()
+
+        # §3：L 层 PaiNN 消息传递，收集每层 (scalar, vector) 轨迹
+        scalar_traj, vector_traj = self.atom_encoder(input_dict, V_flat, E_flat)
+
+        # §一：多头 JK-Net 注意力聚合，将 L 层轨迹压缩为唯一终态
+        S_JK, V_JK = self.jk_aggregator(scalar_traj, vector_traj)
+
+        # §二：标量门控矢量提纯，抑制 JK 聚合引入的跨层噪声
+        S_a, V_a = self.vector_refiner(S_JK, V_JK)
+
+        return S_a, V_a
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 公开 API：暴露 JK 终态特征给下游 SBDD 模型
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def get_jk_features(
+        self, input_dict: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        【下游 SBDD 接口】返回节点级终态条件特征（接口与 PaiNNSingleEncoder 一致）。
+
+        Returns:
+            S_a: [N_total, F]    终态标量特征
+            V_a: [N_total, 3, F] 门控提纯后的等变矢量特征
+        """
+        return self._encode_atoms(input_dict)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 完整前向传播
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def forward(
+        self, input_dict: Dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        """
+        完整前向传播：QM/MM 输入 → 探针密度预测。
+
+        流程：
+            _encode_atoms() → (S_a, V_a)
+            probe_decoder(S_a, V_a) → [B, P_max] log(ρ)
+
+        Returns:
+            probe_output: [B, P_max]  各探针处的预测对数密度
+        """
+        # 编码器阶段：生成唯一静态原子特征
+        S_a, V_a = self._encode_atoms(input_dict)
+
+        # 解码器阶段：多层迭代精化探针隐状态后读出密度
+        probe_output = self.probe_decoder(input_dict, S_a, V_a)
+
+        return probe_output
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # 分步接口：供 Trainer._test_step 缓存 atom_repr 复用
+    # 接口与 PaiNNSingleEncoder 完全一致，Trainer 可透明切换
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def atom_model(
+        self, input_dict: Dict[str, torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        仅执行编码器阶段，返回 (S_a, V_a)。
+        供 Trainer._test_step 在大批次探针时缓存原子特征复用。
+        接口与 PaiNNSingleEncoder.atom_model() 对齐。
+        """
+        return self._encode_atoms(input_dict)
+
+    def probe_model(
+        self,
+        input_dict: Dict[str, torch.Tensor],
+        S_a: torch.Tensor,
+        V_a: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        仅执行解码器阶段，复用已缓存的原子特征。
+        接口与 PaiNNSingleEncoder.probe_model() 对齐。
+        """
+        return self.probe_decoder(input_dict, S_a, V_a)
