@@ -29,6 +29,7 @@ import ase
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as grad_ckpt  # 梯度检查点（activation checkpointing）
 
 import src.data.layer as layer
 from src.data.layer import (
@@ -109,6 +110,39 @@ class PaiNNAtomEncoder(nn.Module):
             for _ in range(num_interactions)
         ])
 
+        # 动态梯度检查点开关（由 Trainer 在每个 batch 前根据图规模动态设置）
+        # True  → 对每对 (interaction, update) 使用 activation checkpointing，
+        #         用重计算换显存，节省约 (L-1)/L 的中间激活，适合大分子体系。
+        # False → 正常前向，速度更快（默认）
+        self.use_checkpoint: bool = False
+
+    @staticmethod
+    def _painn_layer_fn(
+        interact: nn.Module,
+        update:   nn.Module,
+        scalar:   torch.Tensor,
+        vector:   torch.Tensor,
+        edge_state:      torch.Tensor,
+        edges_diff:      torch.Tensor,
+        edges_distance:  torch.Tensor,
+        edges:           torch.Tensor,
+    ):
+        """
+        单层 PaiNN 前向辅助函数（interaction + update）。
+
+        封装为静态方法供 torch.utils.checkpoint.checkpoint() 调用：
+        checkpoint 需要一个可调用对象，其所有输入均为 Tensor（或允许非 Tensor，
+        但非 Tensor 在重计算时会被原样复用）。
+
+        使用 use_reentrant=False（PyTorch >= 2.0 推荐）的原因：
+          - 与 create_graph=True（compute_probe_grad 场景）完全兼容
+          - 可正确处理高阶导数（二阶自动微分）
+          - 不依赖 PyTorch 的可重入反向传播机制，更鲁棒
+        """
+        scalar, vector = interact(scalar, vector, edge_state, edges_diff, edges_distance, edges)
+        scalar, vector = update(scalar, vector)
+        return scalar, vector
+
     def forward(
         self,
         input_dict: Dict[str, torch.Tensor],
@@ -117,6 +151,12 @@ class PaiNNAtomEncoder(nn.Module):
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
         """
         执行 L 层 PaiNN 消息传递，收集每层输出的特征轨迹。
+
+        若 self.use_checkpoint=True，每对 (interaction, update) 使用
+        torch.utils.checkpoint 进行 activation checkpointing：
+          - 不保存中间激活，前向时只保留输入/输出
+          - 反向传播时重新运行 _painn_layer_fn 来恢复激活值
+          - use_reentrant=False 确保与 create_graph=True 兼容
 
         Returns:
             scalar_traj: List[Tensor]  长度 L，每项 shape [N_total, F]
@@ -174,13 +214,24 @@ class PaiNNAtomEncoder(nn.Module):
         vector_traj: List[torch.Tensor] = []
 
         for interact_layer, update_layer in zip(self.interactions, self.updates):
-            nodes_scalar, nodes_vector = interact_layer(
-                nodes_scalar, nodes_vector,
-                edge_state, edges_diff, edges_distance, edges,
-            )
-            nodes_scalar, nodes_vector = update_layer(
-                nodes_scalar, nodes_vector
-            )
+            if self.use_checkpoint:
+                # Activation checkpointing：不保存中间激活，以重计算换显存。
+                # use_reentrant=False 是 PyTorch >= 2.0 的推荐模式，
+                # 支持高阶梯度（与 create_graph=True 的 autograd.grad 兼容）。
+                nodes_scalar, nodes_vector = grad_ckpt.checkpoint(
+                    self._painn_layer_fn,
+                    interact_layer, update_layer,
+                    nodes_scalar, nodes_vector,
+                    edge_state, edges_diff, edges_distance, edges,
+                    use_reentrant=False,
+                )
+            else:
+                # 正常前向（图规模较小时默认路径）
+                nodes_scalar, nodes_vector = self._painn_layer_fn(
+                    interact_layer, update_layer,
+                    nodes_scalar, nodes_vector,
+                    edge_state, edges_diff, edges_distance, edges,
+                )
             scalar_traj.append(nodes_scalar)
             vector_traj.append(nodes_vector)
 

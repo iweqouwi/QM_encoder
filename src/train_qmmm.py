@@ -249,17 +249,25 @@ def train_worker(rank: int, cfg: dict, env: dict):
     # scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
     scheduler = PowerDecayScheduler(optimizer, alpha=0.4, beta=100000)
 
+    # ── 激活检查点 / OOM 防护阈值 ──────────────────────────────────────────────
+    # 从 YAML memory 节读取；若缺省则沿用 Trainer 默认值（120 QM / 600 MM）。
+    mem_cfg = cfg.get("memory", {})
+    ckpt_atom_thresh = mem_cfg.get("checkpoint_atom_threshold", 120)
+    ckpt_mm_thresh   = mem_cfg.get("checkpoint_mm_threshold",   600)
+
     trainer = Trainer(
-        model               = model,
-        optimizer           = optimizer,
-        scheduler           = scheduler,
-        criterion           = criterion,
-        log_dir             = cfg["log_dir"],
-        gpu_id              = rank,
-        global_rank         = global_rank,
-        load_checkpoint_path= cfg.get("checkpoint_path", None),
-        log_steps           = cfg.get("log_steps", 50),
-        compute_probe_grad  = compute_probe_grad,  # 梯度联合监督开关
+        model                      = model,
+        optimizer                  = optimizer,
+        scheduler                  = scheduler,
+        criterion                  = criterion,
+        log_dir                    = cfg["log_dir"],
+        gpu_id                     = rank,
+        global_rank                = global_rank,
+        load_checkpoint_path       = cfg.get("checkpoint_path", None),
+        log_steps                  = cfg.get("log_steps", 50),
+        compute_probe_grad         = compute_probe_grad,        # 梯度联合监督开关
+        checkpoint_atom_threshold  = ckpt_atom_thresh,          # QM 原子数触发激活检查点的阈值
+        checkpoint_mm_threshold    = ckpt_mm_thresh,            # MM 原子数触发激活检查点的阈值
     )
 
     train_dl = datamodule.train_dataloader()
