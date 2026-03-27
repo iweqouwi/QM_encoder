@@ -19,19 +19,17 @@
 #   nohup python src/train_qmmm.py --config configs/train_painn_iterative_config.yaml > train.log 2>&1 &
 #
 # 断点续训：
-#   nohup python src/train_qmmm.py \
-#     --config configs/train_painn_iterative_config.yaml \
-#     --checkpoint results/painn_iterative_decoder/checkpoint.pt \
-#     > /train.log 2>&1 &
+#   nohup python src/train_qmmm.py --config configs/train_painn_iterative_config.yaml --checkpoint results/painn_iterative_decoder/checkpoint.pt > train.log 2>&1 &
 # =============================================================================
 
 # ── 随机种子 ───────────────────────────────────────────────────────────────────
 seed: 42
 
 # ── 分布式训练 (DDP) ──────────────────────────────────────────────────────────
-nprocs: 4          # 使用的 GPU 数量（单机）
+nprocs: 2          # 使用的 GPU 数量（单机）
 nnodes: 1          # 节点数（单机固定为 1）
 master_port: 29503 # 与其他实验使用不同端口，避免冲突
+gpu_memory_threshold_mb: 2048  # GPU 空闲内存阈值（MB），自动分配时使用
 
 # ── 日志与检查点 ──────────────────────────────────────────────────────────────
 log_dir: "results/painn_iterative_decoder"
@@ -45,12 +43,12 @@ steps: 1000000
 # 数据配置（与基线完全共用同一数据管道）
 # =============================================================================
 data:
-  data_root: "/home/hk/project/qmmm_hdf5"   # HDF5 数据根目录
+  data_root: "/home/hk/project/surface_hdf5"   # HDF5 数据根目录
 
   batch_size: 2
 
   # 每个样本训练/验证时随机抽取的探针点数
-  train_probes: 6000
+  train_probes: 3000
   val_probes:   10000
   test_probes:  10000
 
@@ -106,17 +104,33 @@ model:
     output_bias_init: -6.10
 
 # =============================================================================
-# 损失函数（与基线完全相同）
+# 损失函数 (DensityGradLoss)
+#
+# 联合监督电子密度标量和密度梯度：
+#   L_total = lambda_rho * L_rho + lambda_mag * L_mag + lambda_dir * L_dir
+#
+#   L_rho : 对数域 Huber 损失（密度标量）
+#   L_mag : 相对梯度 MSE（梯度幅度，需 probe_grad 字段）
+#   L_dir : 密度加权余弦损失（梯度方向，可选）
+#
+# 注：lambda_mag > 0 时训练显存增加约 30~50%（需保留前向计算图）
 # =============================================================================
 loss:
-  eps: 1.0e-8     # log(|ρ| + eps) 的数值稳定小量
-  mse_weight: 0   # 0 = 纯 Log-MSE（推荐）；>0 时混入物理空间 MSE
+  eps: 1.0e-8         # log 和除法的数值稳定小量
+
+  # ── 分项权重 ──────────────────────────────────────────────────────────────
+  lambda_rho:  1.0    # 密度 Huber 损失权重（主监督信号，建议保持 1.0）
+  lambda_mag:  1.0    # 梯度幅度损失权重；设为 0 则退化为纯密度训练
+  lambda_dir:  1.0    # 梯度方向余弦损失权重；0 = 禁用（低密度区域梯度方向噪声大）
+
+  # ── Huber 损失折点 ────────────────────────────────────────────────────────
+  huber_delta: 1.0    # 对数空间中 L2/L1 切换的折点 δ（单位：nats）
 
 # =============================================================================
 # 优化器 (AdamW)（与基线完全相同）
 # =============================================================================
 optimizer:
-  lr: 5.0e-4
+  lr: 1.0e-4
   weight_decay: 0.0
   betas: [0.9, 0.999]
   eps: 1.0e-8
@@ -126,4 +140,4 @@ optimizer:
 # lr_t = lr_0 × (0.1)^(t/beta)
 # =============================================================================
 scheduler:
-  beta: 70000   # 每 6000 步学习率衰减到原来的 10%，与基线一致
+  beta: 20000   # 每 6000 步学习率衰减到原来的 10%，与基线一致

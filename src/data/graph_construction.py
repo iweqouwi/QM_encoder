@@ -30,12 +30,13 @@ class GraphConstructor(object):
         将 HDF5 读入的 QM/MM 数据字典转换为模型所需的图字典。
 
         data_dict 字段：
-            qm_positions  [N, 3] float32  QM 区域原子坐标
+            qm_positions  [N, 3] float32  QM 区域原子坐标 (Å)
             qm_numbers    [N]    int16    QM 区域原子序数
-            mm_positions  [M, 3] float32  MM 区域原子坐标
+            mm_positions  [M, 3] float32  MM 区域原子坐标 (Å)
             mm_charges    [M]    float32  MM 区域原子偏电荷
-            probe_xyz     [P, 3] float32  预设探针坐标
-            probe_target  [P]    float32  探针处的电子密度目标值
+            probe_xyz     [P, 3] float32  预设探针坐标 (Å)
+            probe_target  [P]    float32  探针处的电子密度目标值 (e/Å³)
+            probe_grad    [P, 3] float32  探针处电子密度梯度目标值 (e/Å⁴)  [可选，新增]
         """
         qm_positions = data_dict["qm_positions"].astype(np.float32)   # [N, 3]
         qm_numbers   = data_dict["qm_numbers"].astype(np.int64)        # [N]
@@ -44,12 +45,22 @@ class GraphConstructor(object):
         probe_xyz    = data_dict["probe_xyz"].astype(np.float32)      # [P, 3]
         probe_target = data_dict["probe_target"].astype(np.float32)   # [P]
 
-        # 训练时按 num_probes 随机子采样探针
+        # 【新增】读取梯度字段，若 data_dict 中不存在则退化为全零（兼容旧数据）
+        # probe_grad 单位：e/Å⁴（密度梯度，由 Pipeline_prep.py 写入）
+        if "probe_grad" in data_dict:
+            probe_grad = data_dict["probe_grad"].astype(np.float32)    # [P, 3]
+        else:
+            probe_grad = np.zeros((len(probe_target), 3), dtype=np.float32)
+
+        # 训练时按 num_probes 随机子采样探针。
+        # 关键：probe_xyz、probe_target、probe_grad 必须使用完全相同的 idx，
+        # 保证三者在空间上严格对应同一批探针点。
         if self.num_probes is not None:
-            n = min(self.num_probes, len(probe_xyz))
+            n   = min(self.num_probes, len(probe_xyz))
             idx = np.random.choice(len(probe_xyz), size=n, replace=False)
             probe_xyz    = probe_xyz[idx]
             probe_target = probe_target[idx]
+            probe_grad   = probe_grad[idx]             # 与 probe_xyz 同步子采样
 
         # 构建 QM-QM 原子间边
         atom_edges = self._qm_to_graph(qm_positions)
@@ -65,6 +76,7 @@ class GraphConstructor(object):
             "probe_edges":              torch.tensor(probe_edges),
             "probe_edges_displacement": torch.zeros(len(probe_edges), 3, dtype=self.default_type),
             "probe_target":             torch.tensor(probe_target, dtype=self.default_type),
+            "probe_grad":               torch.tensor(probe_grad,   dtype=self.default_type),  # [P, 3] 梯度（新增）
             "num_nodes":                torch.tensor(len(qm_numbers)),
             "num_atom_edges":           torch.tensor(len(atom_edges)),
             "num_probes":               torch.tensor(len(probe_target)),

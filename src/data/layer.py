@@ -422,8 +422,9 @@ class PaiNNInteraction(nn.Module):
             torch.linalg.norm(edge_vector, dim=1, keepdim=True), torch.tensor(1e-12)
         )  # num_edges, 3
 
+        # 换成多项式截断函数有利于求电子密度梯度
         filter_weight = self.filter_layer(edge_state)  # num_edges, 3*node_size
-        filter_weight = filter_weight * cosine_cutoff(edge_distance, self.cutoff)
+        filter_weight = filter_weight * polynomial_envelope(edge_distance, self.cutoff)
 
         scalar_output = self.scalar_message_mlp(
             node_state_scalar
@@ -524,9 +525,9 @@ class PaiNNInteractionOneWay(nn.Module):
         edge_vector_normalised = edge_vector / torch.maximum(
             torch.linalg.norm(edge_vector, dim=1, keepdim=True), torch.tensor(1e-12)
         )  # num_edges, 3
-
+        # 换成多项式截断函数有利于求电子密度梯度
         filter_weight = self.filter_layer(edge_state)  # num_edges, 3*node_size
-        filter_weight = filter_weight * cosine_cutoff(edge_distance, self.cutoff)
+        filter_weight = filter_weight * polynomial_envelope(edge_distance, self.cutoff)
 
         scalar_output = self.scalar_message_mlp(
             sender_node_state_scalar

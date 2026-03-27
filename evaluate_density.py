@@ -11,9 +11,9 @@ from torch.utils.data import DataLoader, Subset
 # 确保项目内部模块可以被导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.charge3net.data.dataset import DensityData, DensityGraphDataset
-from src.charge3net.data.collate import collate_list_of_dicts
-from src.charge3net.data.graph_construction import GraphConstructor
+from src.data.dataset import DensityData, DensityGraphDataset
+from src.data.collate import collate_list_of_dicts
+from src.data.graph_construction import GraphConstructor
 from src.train_qmmm import build_model  # 复用你 train_qmmm.py 中的模型构建工厂
 
 def calculate_metrics(preds, targets):
@@ -106,8 +106,8 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate QM/MM Density Encoder")
     parser.add_argument("--data_dir", type=str, default="/home/hk/project/qmmm_hdf5", help="包含 HDF5 文件的文件夹路径")
     parser.add_argument("--test_ratio", type=float, default=0.1, help="测试抽样比例 (0.0 到 1.0，默认 0.1 即 10%)")
-    parser.add_argument("--config", type=str, default="/home/hk/project/QM_encoder/configs/train_painn_config.yaml", help="模型对应的 YAML 配置文件路径")
-    parser.add_argument("--checkpoint", type=str, default="/home/hk/project/QM_encoder/results/painn_768_encoder/checkpoint.pt", help=".pt 权重文件路径")
+    parser.add_argument("--config", type=str, default="/home/hk/project/QM_encoder/configs/train_painn_iterative_config.yaml", help="模型对应的 YAML 配置文件路径")
+    parser.add_argument("--checkpoint", type=str, default="/home/hk/project/QM_encoder/results/painn_iterative_decoder/checkpoint.pt", help=".pt 权重文件路径")
     parser.add_argument("--batch_size", type=int, default=4, help="测试时的 Batch Size")
     args = parser.parse_args()
 

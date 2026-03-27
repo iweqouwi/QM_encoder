@@ -16,6 +16,7 @@ import sys
 import math
 import argparse
 import yaml
+import subprocess  # <--- 新增：用于调用 nvidia-smi
 from functools import partial
 
 # 确保项目根目录在 Python 路径中，以便 src.* 包导入正常工作
@@ -32,8 +33,46 @@ from src.data.dataset import DensityDatamodule
 from src.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
 from src.models.e3 import QMEnvironmentEncoder
 from src.models.deepdft_painn import DeepDFTPainnModel
-from src.models.loss import LogMSELoss
+from src.models.loss import LogMSELoss, DensityGradLoss
 from src.trainer import Trainer
+from src.models.scheduler import PowerDecayScheduler
+
+
+# =============================================================================
+# 辅助函数：自动检测空闲 GPU
+# =============================================================================
+def get_free_gpus(num_required: int, max_memory_usage: int = 2048) -> list:
+    """
+    使用 nvidia-smi 查询空闲 GPU。
+    
+    Args:
+        num_required: 需要的 GPU 数量
+        max_memory_usage: 判定为"空闲"的显存占用上限（单位：MB）
+        
+    Returns:
+        包含物理 GPU 索引的字符串列表
+    """
+    try:
+        # 获取所有 GPU 的索引和显存使用情况
+        smi_output = subprocess.check_output(
+            ['nvidia-smi', '--query-gpu=index,memory.used', '--format=csv,nounits,noheader'],
+            encoding='utf-8'
+        )
+        free_gpus = []
+        for line in smi_output.strip().split('\n'):
+            idx, mem = line.split(',')
+            if int(mem.strip()) < max_memory_usage:
+                free_gpus.append(idx.strip())
+        
+        if len(free_gpus) < num_required:
+            raise RuntimeError(
+                f"需要 {num_required} 张空闲 GPU，但只找到 {len(free_gpus)} 张符合条件 (<{max_memory_usage}MB) "
+                f"的 GPU。空闲列表: {free_gpus}"
+            )
+        
+        return free_gpus[:num_required]
+    except Exception as e:
+        raise RuntimeError(f"检测空闲 GPU 失败，请检查 nvidia-smi 是否可用: {e}")
 
 
 # =============================================================================
@@ -43,26 +82,12 @@ from src.trainer import Trainer
 def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
     """
     根据 cfg["model"]["backend"] 实例化对应模型。
-
-    Args:
-        cfg    (dict):  完整配置字典
-        cutoff (float): 来自 cfg["graph"]["cutoff"] 的截断半径
-
-    Returns:
-        torch.nn.Module: 已实例化的模型（尚未移至 GPU）
-
-    Raises:
-        ValueError: backend 字段不在已知集合中时抛出
     """
     m = cfg["model"]
     backend = m.get("backend", "painn_single").lower()
 
     if backend == "painn_single":
-        # ── PaiNNSingleEncoder（单步 ContinuousFilter 读出，原名 PaiNNQMEncoder）──
-        # YAML 配置节点键名：painn_single
         p = m["painn_single"]
-
-        # distance_embedding_size / D_rbf 支持 null（由模型内部自动推导为 F//2）
         dist_emb = p.get("distance_embedding_size") or None
         d_rbf    = p.get("D_rbf") or None
 
@@ -77,13 +102,7 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
         )
 
     elif backend == "painn_iterative":
-        # ── PaiNNIterativeEncoder（多层迭代精化解码器版本）───────────────────
-        # 编码器阶段与 PaiNNSingleEncoder 相同（MMPhysics + PaiNN + JK + 门控提纯），
-        # 解码器改用 IterativeProbeDecoder（探针从零出发多轮向静态原子特征学习）
-        # YAML 配置节点键名：painn_iterative
         p = m.get("painn_iterative", {})
-
-        # distance_embedding_size 支持 null → 自动设为 hidden_size // 2
         dist_emb = p.get("distance_embedding_size") or None
 
         model = PaiNNIterativeEncoder(
@@ -98,7 +117,6 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
         )
 
     elif backend == "e3nn":
-        # ── QMEnvironmentEncoder（旧架构，e3.py E3 等变）─────────────────────
         e = m["e3nn"]
         model = QMEnvironmentEncoder(
             num_interactions = e["num_interactions"],
@@ -109,11 +127,9 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
             D_v              = e["D_v"],
             D_rbf            = e["D_rbf"],
         )
-        # E3nn 同样需要偏置初始化, 批判使用这个，这个是根据训练数据统计得到的玄学值，能显著提升训练初期的稳定性和收敛速度
         _init_output_bias(model, -6.10)
 
     elif backend == "deepdft_painn":
-        # ── DeepDFT PaiNN 基线（含 MM 静电场注入，与 PaiNNSingleEncoder 输入对齐）──
         p = m.get("deepdft_painn", {})
         dist_emb = p.get("distance_embedding_size") or None
         model = DeepDFTPainnModel(
@@ -126,29 +142,12 @@ def build_model(cfg: dict, cutoff: float) -> torch.nn.Module:
         )
 
     else:
-        raise ValueError(
-            f"未知的模型后端 backend='{backend}'，"
-            f"请在 YAML 中将 model.backend 设为 "
-            f"'painn_single'、'painn_iterative'、'e3nn' 或 'deepdft_painn'。"
-        )
+        raise ValueError(f"未知的模型后端 backend='{backend}'")
 
     return model
 
 
 def _init_output_bias(model: torch.nn.Module, bias_value: float) -> None:
-    """
-    遍历模型，将所有 out_features==1 的 Linear 层的 bias 初始化为 bias_value。
-
-    物理动机：模型输出的是对数密度 log(ρ)
-    平均值 (Mean): 3.01e-3 a.u. ≈ 0.082 eV/Å³，ln(3.01e-3) ≈ -5.81
-    中位数 (P50): 2.23e-3 a.u. ≈ 0.057 eV/Å³，ln(2.23e-3) ≈ -6.10，根据训练数据统计得到的玄学
-    将最终输出层 bias 初始化为该值，可避免训练初期因输出偏离真实量级
-    而产生的极大梯度，显著提升收敛速度和训练稳定性。
-
-    Args:
-        model      (nn.Module): 待初始化的模型
-        bias_value (float):     bias 初始化目标值
-    """
     for module in model.modules():
         if (
             isinstance(module, torch.nn.Linear)
@@ -163,54 +162,27 @@ def _init_output_bias(model: torch.nn.Module, bias_value: float) -> None:
 # =============================================================================
 
 def train_worker(rank: int, cfg: dict, env: dict):
-    """
-    DDP 子进程的实际训练逻辑。由 mp.spawn 自动注入 rank 参数。
-
-    Args:
-        rank (int): 当前进程在本机的 GPU 编号（0 ~ nprocs-1）
-        cfg  (dict): 从 YAML 解析的完整配置字典
-        env  (dict): DDP 通信环境参数（master_addr, master_port, world_size 等）
-    """
-    # 这是一个调试选项，开启后 PyTorch 在反向传播时会检查异常（如 NaN/Inf）并提供完整的堆栈跟踪，便于定位问题
-    # torch.autograd.set_detect_anomaly(True)
-    # ── 1. 计算全局进程编号 (Global Rank) ────────────────────────────────────
-    # 单机训练：group_rank = 0，global_rank = rank
-    # 多机训练：group_rank = 当前节点编号，global_rank 跨所有节点唯一
+    # rank 此时为逻辑序号（0 到 nprocs-1），受 CUDA_VISIBLE_DEVICES 限制，它将自动映射到对应物理卡
     global_rank = env["group_rank"] * cfg["nprocs"] + rank
 
-    # ── 2. 固定随机种子（每张 GPU 使用不同种子）──────────────────────────────
-    # 注意：seed 必须在 global_rank 确定后再设置，以区分各卡的随机状态。
-    # PyTorch RNG 差异化后，DataLoader 各 worker 的 base_seed 也会自动不同，
-    # 配合 worker_init_fn 可保证探针采样在卡间和 worker 间均独立多样。
     torch.manual_seed(cfg["seed"] + global_rank)
     np.random.seed(cfg["seed"] + global_rank)
 
-    # ── 3. 初始化 NCCL 分布式通信组 ─────────────────────────────────────────
     init_process_group(
         backend="nccl",
         init_method="env://",
         rank=global_rank,
         world_size=env["world_size"],
     )
-    torch.cuda.set_device(rank)   # 强制当前进程仅使用被分配的那张显卡
+    torch.cuda.set_device(rank)   # 强制当前进程仅使用被分配的那张显卡（逻辑卡）
 
-    print(f"[Rank {global_rank}/{env['world_size']}] 初始化完成，使用 GPU cuda:{rank}")
+    print(f"[Rank {global_rank}/{env['world_size']}] 初始化完成，使用逻辑 GPU cuda:{rank}")
 
-    # =========================================================================
-    # 4. 实例化图构建器（GraphConstructor）
-    # =========================================================================
-    # GraphConstructor 是一个 callable，__call__(data_dict) 将 HDF5 原始数据
-    # 转换为模型所需的图字典（节点、边、探针坐标等）。
-    # DensityDatamodule 要求传入一个"工厂函数"，即接受 num_probes 参数后
-    # 返回 GraphConstructor 实例的函数，因此这里用 partial 绑定 cutoff。
     graph_constructor_factory = partial(
         GraphConstructor,
         cutoff=cfg["graph"]["cutoff"],
     )
 
-    # =========================================================================
-    # 5. 实例化数据模块（DensityDatamodule）
-    # =========================================================================
     d = cfg["data"]
     datamodule = DensityDatamodule(
         data_root          = d["data_root"],
@@ -226,33 +198,42 @@ def train_worker(rank: int, cfg: dict, env: dict):
         split_file         = d.get("split_file", None),
     )
 
-    # =========================================================================
-    # 6. 实例化模型（根据 backend 字段分发）
-    # =========================================================================
     model = build_model(cfg, cutoff=cfg["graph"]["cutoff"])
 
     if global_rank == 0:
         backend = cfg["model"].get("backend", "painn_single").lower()
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        print(
-            f"模型后端：{backend.upper()}  |  "
-            f"参数量：{n_params:,} ({n_params / 1e6:.2f}M)"
-        )
+        print(f"模型后端：{backend.upper()}  |  参数量：{n_params:,} ({n_params / 1e6:.2f}M)")
 
-    # =========================================================================
-    # 7. 实例化损失函数（LogMSELoss）
-    # =========================================================================
-    # L = MSE(log(|ρ_pred| + ε), log(|ρ_true| + ε))
-    # 对数空间中的 MSE 强制模型同等关注 NCI 弱相互作用区域和化学键强区域
     l = cfg["loss"]
-    criterion = LogMSELoss(
-        eps        = l["eps"],
-        mse_weight = l["mse_weight"],
-    )
 
-    # =========================================================================
-    # 8. 实例化优化器（AdamW）
-    # =========================================================================
+    # ── 损失函数选择 ──────────────────────────────────────────────────────────
+    # 若配置文件中出现 lambda_rho / lambda_mag / lambda_dir 字段，
+    # 则使用新版联合训练损失 DensityGradLoss（支持密度 + 梯度双监督）；
+    # 否则退化为旧版 LogMSELoss（向后兼容纯密度训练配置）。
+    if "lambda_rho" in l:
+        criterion = DensityGradLoss(
+            eps         = l.get("eps",         1e-8),
+            lambda_rho  = l.get("lambda_rho",  1.0),
+            lambda_mag  = l.get("lambda_mag",  0.1),
+            lambda_dir  = l.get("lambda_dir",  0.0),
+            huber_delta = l.get("huber_delta", 1.0),
+        )
+        # 当 lambda_mag > 0 时，Trainer 需要通过 autograd 计算探针坐标梯度
+        compute_probe_grad = l.get("lambda_mag", 0.0) > 0.0
+    else:
+        # 旧版配置兼容：使用 LogMSELoss
+        criterion = LogMSELoss(
+            eps        = l.get("eps",        1e-8),
+            mse_weight = l.get("mse_weight", 0.0),
+        )
+        compute_probe_grad = False
+
+    if global_rank == 0:
+        print(f"损失函数：{criterion}")
+        if compute_probe_grad:
+            print("  ↳ 已启用探针坐标梯度监督（lambda_mag > 0），训练显存占用将增加约 30~50%")
+
     o = cfg["optimizer"]
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -261,19 +242,13 @@ def train_worker(rank: int, cfg: dict, env: dict):
         betas        = tuple(o.get("betas", [0.9, 0.999])),
         eps          = o.get("eps", 1e-8),
     )
-
-    # =========================================================================
-    # 9. 实例化学习率调度器（ExponentialLR）
-    # =========================================================================
     # 公式：lr_t = lr_0 × gamma^t，gamma = 0.1^(1/beta)
     # 物理意义：每经过 beta 步，学习率衰减到当前值的 10%
-    beta  = cfg["scheduler"]["beta"]
-    gamma = math.exp(math.log(0.1) / beta)
-    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
+    # beta  = cfg["scheduler"]["beta"]
+    # gamma = math.exp(math.log(0.1) / beta)
+    # scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
+    scheduler = PowerDecayScheduler(optimizer, alpha=0.4, beta=100000)
 
-    # =========================================================================
-    # 10. 组装训练控制器（Trainer）并启动训练
-    # =========================================================================
     trainer = Trainer(
         model               = model,
         optimizer           = optimizer,
@@ -284,6 +259,7 @@ def train_worker(rank: int, cfg: dict, env: dict):
         global_rank         = global_rank,
         load_checkpoint_path= cfg.get("checkpoint_path", None),
         log_steps           = cfg.get("log_steps", 50),
+        compute_probe_grad  = compute_probe_grad,  # 梯度联合监督开关
     )
 
     train_dl = datamodule.train_dataloader()
@@ -301,44 +277,39 @@ def train_worker(rank: int, cfg: dict, env: dict):
         steps    = cfg["steps"],
     )
 
-    # ── 11. 清理 DDP 资源 ─────────────────────────────────────────────────────
     destroy_process_group()
 
 
 # =============================================================================
-# 主进程入口：解析配置 → 设置 DDP 环境变量 → spawn 子进程
+# 主进程入口
 # =============================================================================
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="QMEnvironmentEncoder 预训练（无 Hydra）"
-    )
-    parser.add_argument(
-        "--config", "-c",
-        type    = str,
-        default = "configs/train_painn_config.yaml",
-        help    = "YAML 配置文件路径",
-    )
-    parser.add_argument(
-        "--checkpoint",
-        type    = str,
-        default = None,
-        help    = "断点续训：覆盖 YAML 中的 checkpoint_path 字段",
-    )
+    parser = argparse.ArgumentParser(description="QMEnvironmentEncoder 预训练（无 Hydra）")
+    parser.add_argument("--config", "-c", type=str, default="configs/train_painn_config.yaml", help="YAML 配置文件路径")
+    parser.add_argument("--checkpoint", type=str, default=None, help="断点续训：覆盖 YAML 中的 checkpoint_path 字段")
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    # 命令行 --checkpoint 优先级高于 YAML 中的配置
     if args.checkpoint is not None:
         cfg["checkpoint_path"] = args.checkpoint
+
+    # ── 自动分配空闲 GPU ──────────────────────────────────────────────────────
+    num_required_gpus = cfg.get("nprocs", 1)
+    print(f"[*] 正在自动检测并分配 {num_required_gpus} 张空闲 GPU...")
+    free_gpus = get_free_gpus(num_required_gpus, max_memory_usage=cfg["gpu_memory_threshold_mb"])
+    
+    # 将找到的物理 GPU 通过环境变量暴露给 PyTorch 进程
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(free_gpus)
+    print(f"[*] 已分配物理 GPU 编号: {free_gpus} (在代码中将被逻辑映射为 cuda:0 ~ cuda:{num_required_gpus-1})")
 
     # ── 构建 DDP 通信环境字典 ─────────────────────────────────────────────────
     env = {
         "master_addr": "localhost",
         "master_port": str(cfg.get("master_port", 29500)),
-        "world_size":  cfg["nnodes"] * cfg["nprocs"],
+        "world_size":  cfg.get("nnodes", 1) * cfg["nprocs"],
         "group_rank":  int(os.environ.get("SLURM_NODEID", "0")),
     }
 
@@ -349,7 +320,6 @@ def main():
     backend = cfg["model"].get("backend", "painn_single").upper()
     print(f"配置文件：{args.config}")
     print(f"数据路径：{cfg['data']['data_root']}")
-    print(f"GPU 数量：{cfg['nprocs']} × 本机 (world_size={env['world_size']})")
     print(f"模型后端：{backend}")
 
     mp.spawn(

@@ -1291,10 +1291,10 @@ class PaiNNIterativeEncoder(nn.Module):
         # §一：多头 JK-Net 注意力聚合，将 L 层轨迹压缩为唯一终态
         S_JK, V_JK = self.jk_aggregator(scalar_traj, vector_traj)
 
-        # §二：标量门控矢量提纯，抑制 JK 聚合引入的跨层噪声
+        # # §二：标量门控矢量提纯，抑制 JK 聚合引入的跨层噪声 先取消，观察 JK 聚合后特征质量
         S_a, V_a = self.vector_refiner(S_JK, V_JK)
 
-        return S_a, V_a
+        return S_JK, V_JK
 
     # ──────────────────────────────────────────────────────────────────────────
     # 公开 API：暴露 JK 终态特征给下游 SBDD 模型

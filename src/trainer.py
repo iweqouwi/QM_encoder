@@ -11,6 +11,7 @@ import numpy as np
 
 from .models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
 from .models.deepdft_painn import DeepDFTPainnModel
+from .models.loss import DensityGradLoss
 from .utils import predictions as pred_utils
 
 class Trainer:
@@ -25,13 +26,33 @@ class Trainer:
         global_rank: int,
         load_checkpoint_path=None,
         log_steps=50,
+        compute_probe_grad: bool = False,
     ):
-        self.local_rank = gpu_id
+        """
+        Args:
+            model               : 待训练的模型。
+            optimizer           : 优化器。
+            scheduler           : 学习率调度器。
+            criterion           : 损失函数（DensityGradLoss 或 LogMSELoss）。
+            log_dir             : TensorBoard / checkpoint 保存目录。
+            gpu_id              : 本进程对应的逻辑 GPU 编号（0 到 nprocs-1）。
+            global_rank         : 跨节点全局 rank。
+            load_checkpoint_path: 断点续训路径，None 表示从头开始。
+            log_steps           : 每隔多少步打印一次 train/loss。
+            compute_probe_grad  : 是否在前向传播后通过 autograd 计算探针坐标梯度
+                                  并传入联合损失函数（DensityGradLoss 的 L_mag / L_dir 分项）。
+                                  启用时需要 criterion 为 DensityGradLoss 且 lambda_mag > 0。
+                                  注意：启用会增加约 30~50% 的显存占用（保留前向计算图）。
+        """
+        self.local_rank  = gpu_id
         self.global_rank = global_rank
-        self.model = model.to(self.local_rank)
-        self.optimizer = optimizer
-        self.scheduler = scheduler
-        self.criterion = criterion
+        self.model       = model.to(self.local_rank)
+        self.optimizer   = optimizer
+        self.scheduler   = scheduler
+        self.criterion   = criterion
+
+        # 是否需要对探针坐标求导（用于梯度联合监督损失）
+        self.compute_probe_grad = compute_probe_grad
 
         self.start_epoch = 0
         self.step = 0
@@ -72,9 +93,12 @@ class Trainer:
         self.model.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         # 注意：学习率调度器的状态通常包含当前的 step 计数器，这对于正确恢复训练非常重要，尤其是当使用基于 step 的调度器时（如线性 warmup）。如果不恢复调度器状态，可能会导致学习率突然变化，影响训练稳定性和收敛。
-        self.scheduler.load_state_dict(checkpoint["scheduler"])
+        # self.scheduler.load_state_dict(checkpoint["scheduler"])
         self.start_epoch = checkpoint["epoch"]
         self.step = checkpoint["step"]
+        # ✅ 2. 新增下面两行：手动让新的调度器"快进"到当前的步数，并覆盖优化器里旧的学习率
+        self.scheduler.last_epoch = self.step - 1
+        self.scheduler.step()
 
     def _load_checkpoint_legacy(self, checkpoint):
         # loads old lightning checkpoints
@@ -96,29 +120,82 @@ class Trainer:
         torch.save(checkpoint, self.checkpoint_path)
 
     def _train_epoch(self):
+        """
+        执行一个完整训练 epoch，遍历 train_dl 的所有 batch。
+
+        梯度联合监督（compute_probe_grad=True 时）的流程：
+          1. 将 batch["probe_xyz"] 替换为一个 requires_grad=True 的新张量，
+             使得前向传播的计算图保留对探针坐标的依赖。
+          2. 前向传播得到 output [B, P]（对数密度预测）。
+          3. 调用 torch.autograd.grad(output.sum(), probe_xyz, create_graph=True)
+             获得 pred_grad [B, P, 3]（对数密度关于探针坐标的梯度，量纲 Å⁻¹）。
+             create_graph=True 是必须的，因为损失函数通过 pred_grad 反传到模型参数，
+             本质上涉及二阶导数（参数关于 Jacobian 的梯度）。
+          4. 构造真实相对梯度并调用 DensityGradLoss.forward 计算联合损失。
+
+        注意：compute_probe_grad=True 会保留完整的前向计算图（不立即释放），
+        显存占用约增加 30~50%，请根据 GPU 资源调整 batch_size。
+        """
         for batch in self.train_dl:
             batch = self._to_device(batch)
-            output = self.model(batch)
+
             if torch.isnan(batch["probe_target"]).any():
-                print("警报：探针标签有 NaN！")
-            output = self.model(batch)
+                # 标签出现 NaN 属于数据问题，记录后跳过（不影响参数）
+                if self.local_rank == 0 and self.global_rank == 0:
+                    logging.warning(f"step: {self.step + 1} 探针标签含有 NaN，已跳过本 batch")
+                continue
 
-            # 🚨 终极拦截！一旦发现输出有 NaN，立刻保存这个“毒药” Batch
-            # if torch.isnan(output).any():
-            #     print(f"\n[致命错误] Step {self.step}: 模型针对当前 Batch 输出了 NaN！")
-                
-            #     # 1. 保存这个作恶的 batch 数据到本地，方便我们稍后离线加载研究
-            #     torch.save(batch, "poisonous_batch.pt")
-            #     print("已将导致 NaN 的 batch 数据保存为 poisonous_batch.pt")
-                
-            #     # 2. 强行中断训练，拿着数据去分析
-            #     raise RuntimeError("前向传播输出 NaN，抓获毒药 Batch！")
-            # (关键！！) 从字典中单独把真实的标签 batch["probe_target"] 拿出来，和预测值一起算 Loss
-            loss = self.criterion(output, batch["probe_target"])
+            # ── 前向传播 ──────────────────────────────────────────────────────
+            if self.compute_probe_grad:
+                # 【梯度联合监督】为探针坐标开启梯度追踪。
+                # 必须先 detach 再创建新张量（batch 中原始张量可能没有 grad_fn），
+                # 然后替换 batch 中的引用，使模型前向传播使用这个可微分的版本。
+                probe_xyz = batch["probe_xyz"].detach().requires_grad_(True)  # [B, P, 3]
+                batch["probe_xyz"] = probe_xyz
+
+                # 前向传播：保留计算图（create_graph 在 autograd.grad 中指定）
+                output = self.model(batch)   # [B, P]
+
+                # 计算 ∂(Σ output) / ∂(probe_xyz)：形状 [B, P, 3]，量纲 Å⁻¹
+                # create_graph=True：将梯度计算本身也纳入计算图，
+                # 使 loss.backward() 能继续通过 pred_grad 反传到模型参数。
+                pred_grad = torch.autograd.grad(
+                    outputs=output.sum(),
+                    inputs=probe_xyz,
+                    create_graph=True,
+                )[0]  # [B, P, 3]
+
+                # 调用联合损失，as_dict=True 便于分项记录到 TensorBoard
+                loss_dict = self.criterion(
+                    pred_log_rho=output,
+                    target_rho=batch["probe_target"],
+                    pred_grad=pred_grad,
+                    target_grad=batch["probe_grad"],   # [B, P, 3]，单位 e/Å⁴（HDF5 新字段）
+                    as_dict=True,
+                )
+                loss = loss_dict["loss"]
+
+            else:
+                # ── 纯密度损失（原始流程，无梯度监督）────────────────────────
+                output = self.model(batch)   # [B, P]
+
+                # 兼容 DensityGradLoss（不传 pred_grad）和旧版 LogMSELoss
+                if isinstance(self.criterion, DensityGradLoss):
+                    loss_dict = self.criterion(
+                        pred_log_rho=output,
+                        target_rho=batch["probe_target"],
+                        as_dict=True,
+                    )
+                    loss = loss_dict["loss"]
+                else:
+                    # 向后兼容旧版 LogMSELoss（直接传 pred 和 target）
+                    loss = self.criterion(output, batch["probe_target"])
+                    loss_dict = None
+
+            # ── NaN/Inf 防护 ──────────────────────────────────────────────────
+            # DDP 场景下必须 all-reduce 同步：若任一卡出现 NaN/Inf，
+            # 所有卡一致跳过本 batch（防止部分卡 backward / 部分卡 continue 导致 NCCL 挂起）。
             self.optimizer.zero_grad()
-
-            # 【NaN 防护】检测 loss 是否异常。DDP 场景下必须 all-reduce 同步决策：若任一卡出现 NaN，所有卡一致跳过本 batch，
-            # 防止部分卡调用 backward() 而另一卡 continue 导致 NCCL 通信挂起。
             _nan_flag = torch.tensor(
                 1.0 if (torch.isnan(loss) or torch.isinf(loss)) else 0.0,
                 device=self.local_rank,
@@ -132,29 +209,47 @@ class Trainer:
                     )
                 continue
 
-            # 1. 先反向传播，计算出所有参数的梯度
+            # ── 反向传播 & 梯度裁剪 & 参数更新 ──────────────────────────────
             loss.backward()
-            
-            # 2. 然后对计算出的梯度进行裁剪，同时用一个变量接收算出来的全局梯度范数
-            # 【新增修复：梯度裁剪防御】防止初期等变网络权重爆炸导致 NaN
+
+            # 梯度裁剪：防止等变网络初期权重爆炸导致 NaN
             total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
-            
-            # 3. 最后根据裁剪后的梯度更新模型权重
+
             self.optimizer.step()
             self.scheduler.step()
-            
+
             self.step += 1
 
+# ── Rank-0 日志记录 ───────────────────────────────────────────────
             if self.local_rank == 0 and self.global_rank == 0:
-                # logging/checkpointing on rank 0 (otherwise would repeat on each node)
                 if self.step % self.log_steps == 0:
-                    last_lr = self.optimizer.param_groups[-1]['lr']
-                    logging.info(f"step: {self.step} train/loss: {loss.item():.6f} grad_norm: {total_norm.item():.4f} lr: {last_lr:.6f}")
+                    last_lr = self.optimizer.param_groups[-1]["lr"]
                     
-                    # 打印刚才保存下来的 total_norm 到 TensorBoard
-                    self.tensorboard.add_scalar("train/grad_norm", total_norm, global_step=self.step)
-                    self.tensorboard.add_scalar("train/loss", loss.item(), global_step=self.step)
-                    self.tensorboard.add_scalar("lr", last_lr, global_step=self.step)
+                    # 【修改 1】把基础信息赋值给 log_str，而不是直接 logging.info
+                    log_str = (
+                        f"step: {self.step} train/loss: {loss.item():.6f} "
+                        f"grad_norm: {total_norm.item():.4f} lr: {last_lr:.6f}"
+                    )
+                    
+                    # 动态遍历字典，把各项子损失拼接到 log_str 后面
+                    if loss_dict is not None:
+                        for k, v in loss_dict.items():
+                            if k != "loss": 
+                                log_str += f" {k}: {v.item():.6f}"
+                                
+                    # 【修改 2】在这里一次性打印完整的一行
+                    logging.info(log_str)
+
+                    self.tensorboard.add_scalar("train/grad_norm", total_norm,       global_step=self.step)
+                    self.tensorboard.add_scalar("train/loss",      loss.item(),      global_step=self.step)
+                    self.tensorboard.add_scalar("lr",              last_lr,          global_step=self.step)
+
+                    # 【修改 3】将各分项动态记录到 TensorBoard，防止出现 KeyError 报错
+                    if loss_dict is not None:
+                        for k, v in loss_dict.items():
+                            if k != "loss":
+                                self.tensorboard.add_scalar(f"train/{k}", v.item(), global_step=self.step)
+
                     self.tensorboard.flush()
 
 

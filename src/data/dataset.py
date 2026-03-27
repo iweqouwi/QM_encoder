@@ -23,12 +23,13 @@ from src.data.graph_construction import GraphConstructor
     Datamodule (分发 DataLoader)
 
     HDF5 格式:
-        /<complex_key>/qm_positions  [N,3] float32
-        /<complex_key>/qm_numbers    [N]   int16
-        /<complex_key>/mm_positions  [M,3] float32
-        /<complex_key>/mm_charges    [M]   float32
-        /<complex_key>/probe_xyz     [P,3] float32
-        /<complex_key>/probe_target  [P]   float32
+        /<complex_key>/qm_positions  [N,3] float32   QM 区域原子坐标 (Å)
+        /<complex_key>/qm_numbers    [N]   int16     QM 区域原子序数
+        /<complex_key>/mm_positions  [M,3] float32   MM 区域原子坐标 (Å)
+        /<complex_key>/mm_charges    [M]   float32   MM 区域原子偏电荷
+        /<complex_key>/probe_xyz     [P,3] float32   探针点坐标 (Å)
+        /<complex_key>/probe_target  [P]   float32   探针处电子密度 (e/Å³)
+        /<complex_key>/probe_grad    [P,3] float32   探针处密度梯度 (e/Å⁴) [新增，可选]
 '''
 
 
@@ -238,18 +239,23 @@ class DensityDataHDF5(torch.utils.data.Dataset):
 
     HDF5 结构：
         /<complex_key>/
-            qm_positions  [N,3] float32
-            qm_numbers    [N]   int16
-            mm_positions  [M,3] float32
-            mm_charges    [M]   float32
-            probe_xyz     [P,3] float32
-            probe_target  [P]   float32
+            qm_positions  [N,3] float32   QM 区域原子坐标 (Å)
+            qm_numbers    [N]   int16     QM 区域原子序数
+            mm_positions  [M,3] float32   MM 区域原子坐标 (Å)
+            mm_charges    [M]   float32   MM 区域原子偏电荷
+            probe_xyz     [P,3] float32   探针点坐标 (Å)
+            probe_target  [P]   float32   探针处电子密度目标值 (e/Å³)
+            probe_grad    [P,3] float32   探针处电子密度梯度目标值 (e/Å⁴)  [可选，新字段]
+
+    向后兼容：若 HDF5 文件中缺少 probe_grad（旧数据），
+    则自动用全零数组填充，不影响纯密度损失训练。
     """
     def __init__(self, filepath, **kwargs):
         super().__init__(**kwargs)
         self.filepath = filepath
-        with h5py.File(filepath, "r") as f: 
-            self.member_list = sorted(list(f.keys())) # member_list 是 HDF5 文件中所有复合体的键列表，按字母顺序排序以确保稳定的索引映射
+        with h5py.File(filepath, "r") as f:
+            # member_list 按字母顺序排序，确保稳定的索引映射
+            self.member_list = sorted(list(f.keys()))
         self.key_to_idx = {k: i for i, k in enumerate(self.member_list)}
 
     def __len__(self):
@@ -267,6 +273,15 @@ class DensityDataHDF5(torch.utils.data.Dataset):
             mm_charges   = grp["mm_charges"][:]
             probe_xyz    = grp["probe_xyz"][:]
             probe_target = grp["probe_target"][:]
+
+            # 【向后兼容】probe_grad 为新增字段，旧 HDF5 文件可能不含此项。
+            # 若不存在则返回全零梯度，GraphConstructor 会将其透传给 graph_dict，
+            # 训练时若 lambda_mag=0 则此字段不参与损失计算，不影响结果。
+            if "probe_grad" in grp:
+                probe_grad = grp["probe_grad"][:]          # [P, 3] float32，单位 e/Å⁴
+            else:
+                probe_grad = np.zeros((len(probe_target), 3), dtype=np.float32)
+
         return {
             "qm_positions": qm_positions,
             "qm_numbers":   qm_numbers,
@@ -274,5 +289,6 @@ class DensityDataHDF5(torch.utils.data.Dataset):
             "mm_charges":   mm_charges,
             "probe_xyz":    probe_xyz,
             "probe_target": probe_target,
+            "probe_grad":   probe_grad,   # [P, 3] 电子密度梯度（新增）
             "metadata":     {"filename": key},
         }

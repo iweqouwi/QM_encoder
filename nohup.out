@@ -1,0 +1,2 @@
+usage: train_qmmm.py [-h] [--config CONFIG] [--checkpoint CHECKPOINT]
+train_qmmm.py: error: unrecognized arguments: train.log
