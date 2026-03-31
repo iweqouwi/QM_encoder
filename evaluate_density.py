@@ -7,6 +7,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from functools import partial
 from torch.utils.data import DataLoader, Subset
+import h5py
 
 # 确保项目内部模块可以被导入
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -101,6 +102,30 @@ def plot_results(preds, targets, save_path="evaluation_results.png"):
     plt.tight_layout()
     plt.savefig(save_path, dpi=300)
     print(f"\n[可视化] 图表已保存至: {save_path}")
+
+def load_system_from_hdf5(data_dir, system_name, device='cpu'):
+    """遍历 data_dir 寻找指定体系的 HDF5 数据并提取到指定设备"""
+    # 获取所有的 .h5 文件
+    h5_files = glob.glob(os.path.join(data_dir, "*.h5")) 
+    
+    for fpath in h5_files:
+        with h5py.File(fpath, 'r', libver='latest') as hf:
+            if system_name in hf:
+                print(f"[*] 成功在 {os.path.basename(fpath)} 中命中体系: {system_name}")
+                group = hf[system_name]
+                
+                # 读取分子结构数据
+                qm_positions = torch.tensor(group['qm_positions'][:], device=device)
+                qm_numbers = torch.tensor(group['qm_numbers'][:], device=device)
+                
+                # 读取点云坐标与真实(GT)物理场
+                probe_xyz = torch.tensor(group['probe_xyz'][:], device=device)
+                probe_target = torch.tensor(group['probe_target'][:], device=device)
+                probe_grad = torch.tensor(group['probe_grad'][:], device=device)
+                
+                return qm_positions, qm_numbers, probe_xyz, probe_target, probe_grad
+                
+    raise ValueError(f"[!] 遍历了 {len(h5_files)} 个分片，未找到体系: {system_name}")
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate QM/MM Density Encoder")

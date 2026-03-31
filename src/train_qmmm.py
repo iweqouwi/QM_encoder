@@ -252,7 +252,7 @@ def train_worker(rank: int, cfg: dict, env: dict):
     # ── 激活检查点 / OOM 防护阈值 ──────────────────────────────────────────────
     # 从 YAML memory 节读取；若缺省则沿用 Trainer 默认值（120 QM / 600 MM）。
     mem_cfg = cfg.get("memory", {})
-    ckpt_atom_thresh = mem_cfg.get("checkpoint_atom_threshold", 120)
+    ckpt_atom_thresh = mem_cfg.get("checkpoint_atom_threshold", 300)
     ckpt_mm_thresh   = mem_cfg.get("checkpoint_mm_threshold",   600)
 
     trainer = Trainer(

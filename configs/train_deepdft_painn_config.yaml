@@ -130,5 +130,5 @@ scheduler:
 # （含义与触发逻辑同 train_single_painn_config.yaml）
 # =============================================================================
 memory:
-  checkpoint_atom_threshold: 1500
-  checkpoint_mm_threshold:   50000
+  checkpoint_atom_threshold: 600
+  checkpoint_mm_threshold:   30000
