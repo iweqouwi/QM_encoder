@@ -33,7 +33,7 @@ from src.data.dataset import DensityDatamodule
 from src.models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
 from src.models.e3 import QMEnvironmentEncoder
 from src.models.deepdft_painn import DeepDFTPainnModel
-from src.models.loss import LogMSELoss, DensityGradLoss
+from src.models.loss import IGMHMultiTaskLoss
 from src.trainer import Trainer
 from src.models.scheduler import PowerDecayScheduler
 
@@ -207,47 +207,50 @@ def train_worker(rank: int, cfg: dict, env: dict):
 
     l = cfg["loss"]
 
-    # ── 损失函数选择 ──────────────────────────────────────────────────────────
-    # 若配置文件中出现 lambda_rho / lambda_mag / lambda_dir 字段，
-    # 则使用新版联合训练损失 DensityGradLoss（支持密度 + 梯度双监督）；
-    # 否则退化为旧版 LogMSELoss（向后兼容纯密度训练配置）。
-    if "lambda_rho" in l:
-        criterion = DensityGradLoss(
-            eps         = l.get("eps",         1e-8),
-            lambda_rho  = l.get("lambda_rho",  1.0),
-            lambda_mag  = l.get("lambda_mag",  0.1),
-            lambda_dir  = l.get("lambda_dir",  0.0),
-            huber_delta = l.get("huber_delta", 1.0),
-        )
-        # 当 lambda_mag > 0 时，Trainer 需要通过 autograd 计算探针坐标梯度
-        compute_probe_grad = l.get("lambda_mag", 0.0) > 0.0
-    else:
-        # 旧版配置兼容：使用 LogMSELoss
-        criterion = LogMSELoss(
-            eps        = l.get("eps",        1e-8),
-            mse_weight = l.get("mse_weight", 0.0),
-        )
-        compute_probe_grad = False
+    # ── 损失函数：IGMHMultiTaskLoss ──────────────────────────────────────────
+    # 四分项多任务损失 + 同方差不确定性自适应加权 + 课程学习调度。
+    # 从 YAML loss 节读取全部超参数；缺省值对应纯密度训练的安全退化。
+    criterion = IGMHMultiTaskLoss(
+        eps            = l.get("eps",            1e-8),
+        huber_delta    = l.get("huber_delta",    1.0),
+        k_tanh         = l.get("k_tanh",         30.0),
+        alpha_dir      = l.get("alpha_dir",      0.1),
+        rho_min        = l.get("rho_min",        0.000675),
+        rho_max        = l.get("rho_max",        1.012),
+        dg_threshold   = l.get("dg_threshold",   0.0638),
+        dg_safe_margin = l.get("dg_safe_margin", 0.0638),
+        phase1_end     = l.get("phase1_end",     5000),
+        phase2_end     = l.get("phase2_end",     15000),
+        sto_h5_path    = l.get("sto_h5_path",    None),
+    )
+
+    # 梯度联合监督开关：启用后 Trainer 通过 autograd 计算 ∇log(ρ̂)，
+    # 供 L_∇ρ 和 L_IGMH 使用。显存占用增加约 30~50%。
+    compute_probe_grad = l.get("compute_probe_grad", False)
 
     if global_rank == 0:
         print(f"损失函数：{criterion}")
         if compute_probe_grad:
-            print("  ↳ 已启用探针坐标梯度监督（lambda_mag > 0），训练显存占用将增加约 30~50%")
+            print("  ↳ 已启用探针坐标梯度监督，训练显存占用将增加约 30~50%")
+        if criterion.promolecular is not None:
+            print(f"  ↳ IGMH ProMolecularField 已加载 STO 参数")
 
     o = cfg["optimizer"]
+    # 将模型参数和损失函数可学习参数（log_var 同方差不确定性权重）一起优化。
+    # criterion.parameters() 包含 4 个 log_var 标量，必须参与梯度下降。
+    all_params = list(model.parameters()) + list(criterion.parameters())
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        all_params,
         lr           = o["lr"],
         weight_decay = o.get("weight_decay", 0.0),
         betas        = tuple(o.get("betas", [0.9, 0.999])),
         eps          = o.get("eps", 1e-8),
     )
-    # 公式：lr_t = lr_0 × gamma^t，gamma = 0.1^(1/beta)
-    # 物理意义：每经过 beta 步，学习率衰减到当前值的 10%
-    # beta  = cfg["scheduler"]["beta"]
-    # gamma = math.exp(math.log(0.1) / beta)
-    # scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=gamma)
-    scheduler = PowerDecayScheduler(optimizer, alpha=0.4, beta=100000)
+    scheduler_config = cfg.get("scheduler", {}) 
+    scheduler = PowerDecayScheduler(optimizer, 
+        alpha=scheduler_config.get("alpha", 0.4), 
+        beta=scheduler_config.get("beta", 100000)
+    )
 
     # ── 激活检查点 / OOM 防护阈值 ──────────────────────────────────────────────
     # 从 YAML memory 节读取；若缺省则沿用 Trainer 默认值（120 QM / 600 MM）。

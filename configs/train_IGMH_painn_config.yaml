@@ -1,20 +1,23 @@
 # =============================================================================
-# DeepDFT PaiNN 基线模型配置
-# 架构：DeepDFT PainnDensityModel + MM 静电场注入
-#        底层全部复用 QM_encoder 的 layer.py 组件
-#        MM 嵌入方式与 PaiNNSingleEncoder 完全一致（保证对比公平）
+# Y-Branch IGMH DeepDFT PaiNN 模型配置
+# 架构：DeepDFTPainnModel (Y-Branch) + MM 静电场注入 + 精确 IGMH 损失
 #
-# 与 PaiNNSingleEncoder 的剩余架构区别（仅架构差异，非输入信息差异）：
-#   - 无 JK-Net 聚合        → 仅用最后一层 PaiNN 特征（无跨层融合）
-#   - 无矢量门控提纯        → ScalarGatedVectorRefinement
-#   - 简化读出 MLP          → Linear(F,F)+SiLU+Linear(F,1)
-#   - 参数量约 1.5M (F=128) → 加入 MM 嵌入层后略大于原始 DeepDFT
+# Y-Branch 双头输出：
+#   Branch A: 3 层 MLP → log(ρ)       密度保真（支持 autograd 梯度监督）
+#   Branch B: 2 层 MLP + tanh → C     平滑符号场（≈ sign(λ₂)）
+#
+# 损失函数：IGMHMultiTaskLoss（4 分项 + 同方差不确定性加权 + 课程调度）
+#   L_ρ:     对数域 Huber 损失
+#   L_color: 平滑符号 MSE
+#   L_∇ρ:    相对梯度损失（幅度 + 方向）
+#   L_IGMH:  精确 Hirshfeld 分片 δg 损失（ProMolecularField GPU 计算）
 #
 # 启动命令（单机多卡）：
-#   nohup python -u src/train_qmmm.py  --config configs/train_deepdft_painn_config.yaml > train.log 2>&1 &
+#   nohup python -u src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml > train.log 2>&1 &
 #
 # 断点续训：
-#   nohup python -u src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml --checkpoint results/deepdft_painn_baseline/checkpoint.pt > train.log 2>&1 &
+#   nohup python -u src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml \
+#     --checkpoint results/deepdft_painn_igmh/checkpoint.pt > train.log 2>&1 &
 # =============================================================================
 
 # ── 随机种子 ───────────────────────────────────────────────────────────────────
@@ -27,7 +30,7 @@ master_port: 29502 # 与其他实验使用不同端口，避免冲突
 gpu_memory_threshold_mb: 2048  # GPU 空闲内存阈值（MB），自动分配时使用
 
 # ── 日志与检查点 ──────────────────────────────────────────────────────────────
-log_dir: "results/deepdft_painn_baseline"
+log_dir: "results/deepdft_painn_igmh"
 checkpoint_path: null   # 断点续训路径，null 表示从头开始
 log_steps: 50           # 每隔多少步打印 train/loss
 
@@ -38,7 +41,7 @@ steps: 1000000
 # 数据配置（与 PaiNNQMEncoder 完全共用同一数据管道）
 # =============================================================================
 data:
-  data_root: "/home/hk/project/surface_hdf5"   # HDF5 数据根目录
+  data_root: "/home/hk/project/Augmented_hdf5"   # HDF5 数据根目录
 
   batch_size: 2
 
@@ -87,27 +90,45 @@ model:
     mm_eps: 1.0e-8
 
 # =============================================================================
-# 损失函数 (DensityGradLoss)
-#
-# 联合监督电子密度标量和密度梯度：
-#   L_total = lambda_rho * L_rho + lambda_mag * L_mag + lambda_dir * L_dir
-#
-#   L_rho : 对数域 Huber 损失（密度标量）
-#   L_mag : 相对梯度 MSE（梯度幅度，需 probe_grad 字段）
-#   L_dir : 密度加权余弦损失（梯度方向，可选）
-#
-# 注：lambda_mag > 0 时训练显存增加约 30~50%（需保留前向计算图）
+# 损失函数 (IGMHMultiTaskLoss)
+# 四分项多任务损失 + 同方差不确定性自适应加权 + 课程学习调度
 # =============================================================================
 loss:
-  eps: 1.0e-8         # log 和除法的数值稳定小量
+  # ── 数值稳定 ──────────────────────────────────────────────────────────────
+  eps: 1.0e-8               # log 和除法的数值稳定小量
+  huber_delta: 1.0          # 对数域 Huber 折点 δ（单位 nats）
 
-  # ── 分项权重 ──────────────────────────────────────────────────────────────
-  lambda_rho:  1.0    # 密度 Huber 损失权重（主监督信号，建议保持 1.0）
-  lambda_mag:  0.1    # 梯度幅度损失权重；设为 0 则退化为纯密度训练
-  lambda_dir:  10    # 梯度方向余弦损失权重；0 = 禁用
+  # ── 梯度监督开关 ──────────────────────────────────────────────────────────
+  # 启用后 Trainer 通过 autograd 计算 ∇log(ρ̂) 并传入 L_∇ρ + L_IGMH。
+  # 注意：显存占用增加约 30~50%（保留前向计算图）。
+  compute_probe_grad: true
 
-  # ── Huber 损失折点 ────────────────────────────────────────────────────────
-  huber_delta: 1.0    # 对数空间中 L2/L1 切换的折点 δ（单位：nats）
+  # ── Branch B 色彩监督 ─────────────────────────────────────────────────────
+  k_tanh: 30.0              # tanh 平滑系数 k (1/a.u.)
+                            # 推导：k = 2.0 / λ₉₅，λ₉₅ ≈ 0.065 a.u.
+                            # 95% 正常 NCI 交互在 tanh 饱和区内获得纯色映射
+
+  # ── 相对梯度损失 (L_∇ρ = L_mag + α·L_dir) ──────────────────────────────
+  alpha_dir: 0.1            # 方向余弦分项权重（幅度为主，方向为辅）
+
+  # ── IGMH 空间掩码阈值 ────────────────────────────────────────────────────
+  # NCI 作用域定义：M = { r | ρ_min < ρ < ρ_max AND δg > dg_threshold }
+  rho_min: 0.000675         # NCI 密度下界 (e/Å³) ≈ 0.0001 a.u.
+  rho_max: 1.012            # NCI 密度上界 (e/Å³) ≈ 0.15 a.u.
+  dg_threshold: 0.0638      # δg_inter 显著性阈值 (e/Å⁴) ≈ 0.005 a.u.
+  dg_safe_margin: 0.0638    # 背景 hinge loss 安全缓冲 (e/Å⁴)
+
+  # ── 课程学习调度 ──────────────────────────────────────────────────────────
+  # Phase 1 (0 ~ phase1_end):          仅 L_ρ（建立密度基础认知）
+  # Phase 2 (phase1_end ~ phase2_end):  线性渐入 L_∇ρ + L_color
+  # Phase 3 (phase2_end+):             全部四项 L_ρ + L_color + L_∇ρ + L_IGMH
+  phase1_end: 5000
+  phase2_end: 15000
+
+  # ── STO 自由原子参数文件 ──────────────────────────────────────────────────
+  # 精确 IGMH δg 计算的 ProMolecularField 模块需要此文件。
+  # 若设为 null 则 L_IGMH 自动禁用（纯密度/梯度训练）。
+  sto_h5_path: "/home/hk/project/visual_IGMH/free_atom_sto.h5"
 
 # =============================================================================
 # 优化器 (AdamW)
@@ -123,8 +144,8 @@ optimizer:
 # lr_t = lr_0 × (0.1)^(t/beta)
 # =============================================================================
 scheduler:
-  beta: 20000   # 每 10000 步学习率衰减到原来的 10%
-
+  beta: 100000   # 每 10000 步学习率衰减到原来的 10%
+  alpha: 0.4    # PowerDecayScheduler 的 alpha 参数，控制衰减曲线形状（0.4 是经验值）
 # =============================================================================
 # 激活检查点 / OOM 防护配置
 # （含义与触发逻辑同 train_single_painn_config.yaml）

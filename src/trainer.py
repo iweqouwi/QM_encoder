@@ -11,7 +11,7 @@ import numpy as np
 
 from .models.painn import PaiNNSingleEncoder, PaiNNIterativeEncoder
 from .models.deepdft_painn import DeepDFTPainnModel
-from .models.loss import DensityGradLoss
+from .models.loss import IGMHMultiTaskLoss
 from .utils import predictions as pred_utils
 
 class Trainer:
@@ -35,15 +35,14 @@ class Trainer:
             model               : 待训练的模型。
             optimizer           : 优化器。
             scheduler           : 学习率调度器。
-            criterion           : 损失函数（DensityGradLoss 或 LogMSELoss）。
+            criterion           : 损失函数（IGMHMultiTaskLoss）。
             log_dir             : TensorBoard / checkpoint 保存目录。
             gpu_id              : 本进程对应的逻辑 GPU 编号（0 到 nprocs-1）。
             global_rank         : 跨节点全局 rank。
             load_checkpoint_path: 断点续训路径，None 表示从头开始。
             log_steps           : 每隔多少步打印一次 train/loss。
             compute_probe_grad  : 是否在前向传播后通过 autograd 计算探针坐标梯度
-                                  并传入联合损失函数（DensityGradLoss 的 L_mag / L_dir 分项）。
-                                  启用时需要 criterion 为 DensityGradLoss 且 lambda_mag > 0。
+                                  并传入联合损失函数（IGMHMultiTaskLoss 的 L_∇ρ / L_IGMH 分项）。
                                   注意：启用会增加约 30~50% 的显存占用（保留前向计算图）。
             checkpoint_atom_threshold : QM 原子数（单个样本）超过该阈值时启用
                                         activation checkpointing。checkpointing 以重计算
@@ -58,10 +57,21 @@ class Trainer:
         self.model       = model.to(self.local_rank)
         self.optimizer   = optimizer
         self.scheduler   = scheduler
-        self.criterion   = criterion
+
+        # 将损失函数移至 GPU（其 log_var 参数和 ProMolecularField STO buffers 需要在 GPU 上）
+        self.criterion = criterion.to(self.local_rank)
 
         # 是否需要对探针坐标求导（用于梯度联合监督损失）
         self.compute_probe_grad = compute_probe_grad
+
+        # 课程调度阶段边界（用于日志输出，从 criterion 中提取）
+        if isinstance(criterion, IGMHMultiTaskLoss):
+            self._phase1_end = criterion.phase1_end
+            self._phase2_end = criterion.phase2_end
+        else:
+            self._phase1_end = 0
+            self._phase2_end = 0
+        self._phase_notified = {2: False, 3: False}  # 阶段转换通知标记
 
         # 动态 activation checkpointing 阈值
         # 当 batch 中任意样本的 QM 或 MM 原子数超过对应阈值时，
@@ -110,11 +120,12 @@ class Trainer:
         if "pytorch-lightning_version" in checkpoint: return self._load_checkpoint_legacy(checkpoint)
         self.model.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
-        # 注意：学习率调度器的状态通常包含当前的 step 计数器，这对于正确恢复训练非常重要，尤其是当使用基于 step 的调度器时（如线性 warmup）。如果不恢复调度器状态，可能会导致学习率突然变化，影响训练稳定性和收敛。
-        # self.scheduler.load_state_dict(checkpoint["scheduler"])
+        # 恢复损失函数状态（log_var 可学习参数 + ProMolecularField buffers）
+        if "criterion" in checkpoint:
+            self.criterion.load_state_dict(checkpoint["criterion"])
         self.start_epoch = checkpoint["epoch"]
         self.step = checkpoint["step"]
-        # ✅ 2. 新增下面两行：手动让新的调度器"快进"到当前的步数，并覆盖优化器里旧的学习率
+        # 手动让调度器"快进"到当前步数
         self.scheduler.last_epoch = self.step - 1
         self.scheduler.step()
 
@@ -131,6 +142,7 @@ class Trainer:
             "epoch": epoch,
             "step": self.step,
             "model": self.model.module.state_dict(),
+            "criterion": self.criterion.state_dict(),  # log_var + ProMolecularField buffers
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
             "best_nmape": self.best_nmape,
@@ -149,6 +161,14 @@ class Trainer:
         if hasattr(underlying, "atom_encoder"):
             underlying.atom_encoder.use_checkpoint = use_ckpt
 
+    def _get_phase(self) -> int:
+        """根据当前训练步数推断课程调度阶段 (1/2/3)。"""
+        if self.step < self._phase1_end:
+            return 1
+        if self.step < self._phase2_end:
+            return 2
+        return 3
+
     def _train_epoch(self):
         """
         执行一个完整训练 epoch，遍历 train_dl 的所有 batch。
@@ -166,16 +186,11 @@ class Trainer:
           OOM 时清空缓存、置位 oom_flag，与 NaN flag 合并为一次 all-reduce，
           确保所有 GPU 同步跳过该 batch，不触发 DDP AllReduce 挂起。
 
-        注意：backward() 不包裹——checkpointing 已将 OOM 概率降到极低；
-        且 backward 期间 DDP AllReduce 已开始，此时单卡 OOM 无法干净恢复。
-
-        compute_probe_grad=True 时的梯度联合监督流程：
-          1. probe_xyz 创建 requires_grad=True 副本替换 batch 中原始张量。
-          2. 前向传播 output [B, P]（对数密度预测）。
-          3. autograd.grad(output.sum(), probe_xyz, create_graph=True)
-             → pred_grad [B, P, 3]（对数密度关于探针坐标梯度，量纲 Å⁻¹）。
-             PaiNNAtomEncoder._painn_layer_fn 使用 use_reentrant=False，与此完全兼容。
-          4. DensityGradLoss 计算三个分项并返回字典。
+        Y-Branch 模型输出处理：
+          - 模型可能返回 dict {"log_rho": [B,P], "color": [B,P]}（Y-Branch）
+            或直接返回 tensor [B,P]（旧后端兼容）
+          - autograd 仅对 log_rho 求导，Branch B 的 color 不参与梯度计算
+          - IGMHMultiTaskLoss 接收完整 batch dict 用于 ProMolecularField 计算
         """
         for batch in self.train_dl:
             batch = self._to_device(batch)
@@ -187,8 +202,6 @@ class Trainer:
                 continue
 
             # ── 动态 activation checkpointing 决策 ───────────────────────────
-            # 根据 batch 中最大 QM 原子数和 MM 原子数决定是否启用 checkpointing。
-            # 任一阈值超标即触发（OR 逻辑），保护大分子体系。
             max_qm_atoms = int(batch["num_nodes"].max().item())
             max_mm_atoms = int(batch["num_mm_atoms"].max().item())
             need_ckpt = (
@@ -198,61 +211,55 @@ class Trainer:
             self._set_model_checkpoint(need_ckpt)
 
             # ── 前向传播 + 损失计算（OOM try-except 兜底）────────────────────
-            # OOM 通常发生在前向分配显存时，捕获后通过 all-reduce 协调所有 GPU 跳过。
-            output    = None
             loss      = None
             loss_dict = None
             oom_local = False
 
             try:
+                # 可选：为探针坐标开启梯度追踪（梯度联合监督）
+                pred_grad = None
                 if self.compute_probe_grad:
-                    # 【梯度联合监督】为探针坐标开启梯度追踪。
-                    # 必须先 detach 再创建新张量（batch 中原始张量可能没有 grad_fn），
-                    # 然后替换 batch 中的引用，使模型前向传播使用这个可微分的版本。
-                    probe_xyz = batch["probe_xyz"].detach().requires_grad_(True)  # [B, P, 3]
+                    probe_xyz = batch["probe_xyz"].detach().requires_grad_(True)
                     batch["probe_xyz"] = probe_xyz
 
-                    # 前向传播（checkpointing 在编码器内部透明处理）
-                    output = self.model(batch)   # [B, P]
+                # ── 前向传播 ─────────────────────────────────────────────────
+                output = self.model(batch)
 
-                    # 计算 ∂(Σ output) / ∂(probe_xyz)：形状 [B, P, 3]，量纲 Å⁻¹
-                    # create_graph=True：将梯度计算本身纳入计算图，
-                    # 使 loss.backward() 能通过 pred_grad 反传到模型参数（二阶微分）。
-                    # PaiNNAtomEncoder 使用 use_reentrant=False，与此完全兼容。
+                # 兼容 Y-Branch（返回 dict）和旧后端（返回 tensor）
+                if isinstance(output, dict):
+                    pred_log_rho = output["log_rho"]       # [B, P]
+                    pred_color   = output.get("color")     # [B, P] or None
+                else:
+                    pred_log_rho = output                  # [B, P]
+                    pred_color   = None
+
+                # ── 可选：计算 ∇log(ρ̂) ──────────────────────────────────────
+                if self.compute_probe_grad:
+                    # autograd.grad 对 log_rho 关于 probe_xyz 求导
+                    # create_graph=True 使 loss.backward() 能反传到模型参数
                     pred_grad = torch.autograd.grad(
-                        outputs=output.sum(),
+                        outputs=pred_log_rho.sum(),
                         inputs=probe_xyz,
                         create_graph=True,
-                    )[0]  # [B, P, 3]
+                    )[0]  # [B, P, 3]，量纲 Å⁻¹
 
-                    loss_dict = self.criterion(
-                        pred_log_rho=output,
-                        target_rho=batch["probe_target"],
-                        pred_grad=pred_grad,
-                        target_grad=batch["probe_grad"],   # [B, P, 3]，单位 e/Å⁴
-                        as_dict=True,
-                    )
-                    loss = loss_dict["loss"]
-
-                else:
-                    # ── 纯密度损失（无梯度监督）──────────────────────────────
-                    output = self.model(batch)   # [B, P]
-
-                    if isinstance(self.criterion, DensityGradLoss):
-                        loss_dict = self.criterion(
-                            pred_log_rho=output,
-                            target_rho=batch["probe_target"],
-                            as_dict=True,
-                        )
-                        loss = loss_dict["loss"]
-                    else:
-                        # 向后兼容旧版 LogMSELoss
-                        loss = self.criterion(output, batch["probe_target"])
+                # ── 统一损失计算 ─────────────────────────────────────────────
+                loss_dict = self.criterion(
+                    pred_log_rho   = pred_log_rho,
+                    pred_color     = pred_color,
+                    target_rho     = batch["probe_target"],
+                    target_lambda2 = batch.get("probe_lambda2"),
+                    target_delta_g = batch.get("probe_delta_g"),
+                    pred_grad      = pred_grad,
+                    target_grad    = batch.get("probe_grad"),
+                    input_dict     = batch,
+                    step           = self.step,
+                    as_dict        = True,
+                )
+                loss = loss_dict["loss"]
 
             except RuntimeError as e:
                 if "out of memory" in str(e).lower():
-                    # 发生 OOM：清空显存缓存，标记本地 OOM 标志。
-                    # zero_grad 防止残留梯度污染下一个 batch。
                     oom_local = True
                     torch.cuda.empty_cache()
                     self.optimizer.zero_grad()
@@ -263,11 +270,9 @@ class Trainer:
                             f"ckpt={'on' if need_ckpt else 'off'})，等待 all-reduce 同步跳过"
                         )
                 else:
-                    raise  # 非 OOM 的 RuntimeError 直接抛出，不静默吞掉
+                    raise
 
             # ── NaN / OOM 联合 all-reduce（一次 collective）─────────────────
-            # 将 NaN flag 和 OOM flag 合并：任一卡出现问题，所有卡一致跳过。
-            # 合并为一次 all-reduce 比两次独立 all-reduce 节省一次通信。
             self.optimizer.zero_grad()
             nan_val = (
                 0.0 if loss is None
@@ -280,7 +285,6 @@ class Trainer:
             torch.distributed.all_reduce(_skip_flag, op=torch.distributed.ReduceOp.MAX)
 
             if _skip_flag.item() > 0.0:
-                # 至少一卡出现问题：所有卡同步跳过，确保 DDP AllReduce 不挂起
                 torch.cuda.empty_cache()
                 if oom_local:
                     self._oom_skip_count += 1
@@ -293,38 +297,63 @@ class Trainer:
                 continue
 
             # ── 反向传播 & 梯度裁剪 & 参数更新 ──────────────────────────────
-            # 到达此处：所有 GPU 的前向传播和损失计算均成功，backward 安全。
             loss.backward()
-
-            # 梯度裁剪：防止等变网络初期权重爆炸导致 NaN
             total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
-
             self.optimizer.step()
             self.scheduler.step()
-
             self.step += 1
 
-            # ── Rank-0 日志记录 ───────────────────────────────────────────────
+            # ── 课程阶段转换通知 ─────────────────────────────────────────────
+            if self.local_rank == 0 and self.global_rank == 0:
+                if self.step == self._phase1_end and not self._phase_notified[2]:
+                    self._phase_notified[2] = True
+                    logging.info("=" * 60)
+                    logging.info("课程调度：进入 Phase 2/3 — 线性渐入 L_grad + L_color")
+                    logging.info("=" * 60)
+                if self.step == self._phase2_end and not self._phase_notified[3]:
+                    self._phase_notified[3] = True
+                    logging.info("=" * 60)
+                    logging.info("课程调度：进入 Phase 3/3 — 全部四项损失激活 (L_rho + L_color + L_grad + L_IGMH)")
+                    logging.info("=" * 60)
+
+            # ── Rank-0 结构化日志记录 ────────────────────────────────────────
             if self.local_rank == 0 and self.global_rank == 0:
                 if self.step % self.log_steps == 0:
                     last_lr = self.optimizer.param_groups[-1]["lr"]
+                    phase = self._get_phase()
 
-                    log_str = (
-                        f"step: {self.step} train/loss: {loss.item():.6f} "
-                        f"grad_norm: {total_norm.item():.4f} lr: {last_lr:.6f}"
-                        + (" [ckpt]" if need_ckpt else "")
-                    )
+                    # ── 结构化控制台输出 ─────────────────────────────────────
                     if loss_dict is not None:
-                        for k, v in loss_dict.items():
-                            if k != "loss":
-                                log_str += f" {k}: {v.item():.6f}"
+                        log_str = (
+                            f"step: {self.step} [Phase {phase}/3] "
+                            f"loss: {loss.item():.4f}"
+                            f" | L_rho={loss_dict['loss_rho'].item():.4f}"
+                            f" L_color={loss_dict['loss_color'].item():.4f}"
+                            f" L_grad={loss_dict['loss_grad'].item():.4f}"
+                            f" L_igmh={loss_dict['loss_igmh'].item():.4f}"
+                            f" | sigma: {loss_dict['sigma_rho'].item():.2f}"
+                            f"/{loss_dict['sigma_color'].item():.2f}"
+                            f"/{loss_dict['sigma_grad'].item():.2f}"
+                            f"/{loss_dict['sigma_igmh'].item():.2f}"
+                            f" | gnorm={total_norm.item():.2f}"
+                            f" lr={last_lr:.1e}"
+                        )
+                        if need_ckpt:
+                            log_str += " [ckpt]"
+                    else:
+                        log_str = (
+                            f"step: {self.step} loss: {loss.item():.6f} "
+                            f"grad_norm: {total_norm.item():.4f} lr: {last_lr:.6f}"
+                        )
                     logging.info(log_str)
 
-                    self.tensorboard.add_scalar("train/grad_norm",       total_norm,                  global_step=self.step)
-                    self.tensorboard.add_scalar("train/loss",            loss.item(),                 global_step=self.step)
-                    self.tensorboard.add_scalar("lr",                    last_lr,                     global_step=self.step)
-                    self.tensorboard.add_scalar("train/checkpoint_used", 1.0 if need_ckpt else 0.0,  global_step=self.step)
-                    self.tensorboard.add_scalar("train/oom_skip_total",  self._oom_skip_count,        global_step=self.step)
+                    # ── TensorBoard 标量 ────────────────────────────────────
+                    self.tensorboard.add_scalar("train/loss",            loss.item(),                global_step=self.step)
+                    self.tensorboard.add_scalar("train/grad_norm",       total_norm,                 global_step=self.step)
+                    self.tensorboard.add_scalar("lr",                    last_lr,                    global_step=self.step)
+                    self.tensorboard.add_scalar("train/checkpoint_used", 1.0 if need_ckpt else 0.0, global_step=self.step)
+                    self.tensorboard.add_scalar("train/oom_skip_total",  self._oom_skip_count,       global_step=self.step)
+                    self.tensorboard.add_scalar("train/phase",           float(phase),               global_step=self.step)
 
                     if loss_dict is not None:
                         for k, v in loss_dict.items():
@@ -351,8 +380,10 @@ class Trainer:
 
         for batch in self.valid_dl:
             batch = self._to_device(batch)
-            log_preds = _infer_model(batch)
+            output = _infer_model(batch)
 
+            # 兼容 Y-Branch dict 输出和旧后端 tensor 输出
+            log_preds = output["log_rho"] if isinstance(output, dict) else output
             log_preds = torch.clamp(log_preds, max=0.0)
             preds = torch.exp(log_preds) # 将 log(ρ) 转换回物理空间的 ρ 进行评估
 
@@ -512,15 +543,22 @@ class Trainer:
                         atom_repr = self.model.module.atom_model(sub_batch)
 
                     if self._is_painn_qm_encoder():
-                        # 新架构：probe_model(input_dict, S_JK, V_JK)
                         S_JK, V_JK = atom_repr
                         outputs = self.model.module.probe_model(sub_batch, S_JK, V_JK)
                     else:
-                        # E3nn：probe_model(input_dict, node_list)
                         outputs = self.model.module.probe_model(sub_batch, atom_repr)
 
-                    loss = self.criterion(outputs, sub_batch["probe_target"])
-                    physical_outputs = torch.exp(torch.clamp(outputs, max=0.0))
+                    # 兼容 dict 和 tensor 输出
+                    log_rho = outputs["log_rho"] if isinstance(outputs, dict) else outputs
+
+                    # 测试时仅用密度损失做粗略评估
+                    loss = self.criterion(
+                        pred_log_rho=log_rho,
+                        pred_color=outputs.get("color") if isinstance(outputs, dict) else None,
+                        target_rho=sub_batch["probe_target"],
+                        as_dict=False,
+                    )
+                    physical_outputs = torch.exp(torch.clamp(log_rho, max=0.0))
                     all_loss.append(loss)
                     all_preds.append(physical_outputs)
                     all_targets.append(sub_batch["probe_target"])
@@ -530,8 +568,14 @@ class Trainer:
                 targets = torch.cat(all_targets, dim=1)
 
             else:
-                log_preds = self.model(batch)
-                loss      = self.criterion(log_preds, batch["probe_target"])
+                output    = self.model(batch)
+                log_preds = output["log_rho"] if isinstance(output, dict) else output
+                loss      = self.criterion(
+                    pred_log_rho=log_preds,
+                    pred_color=output.get("color") if isinstance(output, dict) else None,
+                    target_rho=batch["probe_target"],
+                    as_dict=False,
+                )
                 preds     = torch.exp(torch.clamp(log_preds, max=0.0))
                 targets   = batch["probe_target"]
 

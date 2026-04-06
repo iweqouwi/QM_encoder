@@ -30,37 +30,51 @@ class GraphConstructor(object):
         将 HDF5 读入的 QM/MM 数据字典转换为模型所需的图字典。
 
         data_dict 字段：
-            qm_positions  [N, 3] float32  QM 区域原子坐标 (Å)
-            qm_numbers    [N]    int16    QM 区域原子序数
-            mm_positions  [M, 3] float32  MM 区域原子坐标 (Å)
-            mm_charges    [M]    float32  MM 区域原子偏电荷
-            probe_xyz     [P, 3] float32  预设探针坐标 (Å)
-            probe_target  [P]    float32  探针处的电子密度目标值 (e/Å³)
-            probe_grad    [P, 3] float32  探针处电子密度梯度目标值 (e/Å⁴)  [可选，新增]
+            qm_positions       [N, 3] float32  QM 区域原子坐标 (Å)
+            qm_numbers         [N]    int16    QM 区域原子序数
+            qm_fragment_mask   [N]    int8     片段归属 0=配体 1=口袋 [可选，IGMH]
+            mm_positions       [M, 3] float32  MM 区域原子坐标 (Å)
+            mm_charges         [M]    float32  MM 区域原子偏电荷
+            probe_xyz          [P, 3] float32  预设探针坐标 (Å)
+            probe_target       [P]    float32  探针处的电子密度目标值 (e/Å³)
+            probe_grad         [P, 3] float32  探针处电子密度梯度目标值 (e/Å⁴)  [可选]
+            probe_lambda2      [P]    float32  Hessian 中间特征值 λ₂ (a.u.)    [可选，IGMH]
+            probe_delta_g      [P]    float32  IGMH δg_inter 描述符 (e/Å⁴)    [可选，IGMH]
         """
         qm_positions = data_dict["qm_positions"].astype(np.float32)   # [N, 3]
         qm_numbers   = data_dict["qm_numbers"].astype(np.int64)        # [N]
+
+        # 【可选字段】IGMH 片段归属：0=配体, 1=口袋。旧数据默认全 0。
+        qm_fragment_mask = data_dict.get(
+            "qm_fragment_mask", np.zeros(len(qm_numbers), dtype=np.int8)
+        ).astype(np.int8)                                                # [N]
+
         mm_positions = data_dict["mm_positions"].astype(np.float32)   # [M, 3]
         mm_charges   = data_dict["mm_charges"].astype(np.float32)     # [M]
         probe_xyz    = data_dict["probe_xyz"].astype(np.float32)      # [P, 3]
         probe_target = data_dict["probe_target"].astype(np.float32)   # [P]
 
-        # 【新增】读取梯度字段，若 data_dict 中不存在则退化为全零（兼容旧数据）
-        # probe_grad 单位：e/Å⁴（密度梯度，由 Pipeline_prep.py 写入）
-        if "probe_grad" in data_dict:
-            probe_grad = data_dict["probe_grad"].astype(np.float32)    # [P, 3]
-        else:
-            probe_grad = np.zeros((len(probe_target), 3), dtype=np.float32)
+        # 【可选字段】读取梯度/IGMH 字段，若 data_dict 中不存在则退化为全零（兼容旧数据）
+        probe_grad    = data_dict.get("probe_grad", np.zeros((len(probe_target), 3), dtype=np.float32))
+        probe_grad    = probe_grad.astype(np.float32)                      # [P, 3] e/Å⁴
+
+        probe_lambda2 = data_dict.get("probe_lambda2", np.zeros(len(probe_target), dtype=np.float32))
+        probe_lambda2 = probe_lambda2.astype(np.float32)                   # [P] a.u.
+
+        probe_delta_g = data_dict.get("probe_delta_g", np.zeros(len(probe_target), dtype=np.float32))
+        probe_delta_g = probe_delta_g.astype(np.float32)                   # [P] e/Å⁴
 
         # 训练时按 num_probes 随机子采样探针。
-        # 关键：probe_xyz、probe_target、probe_grad 必须使用完全相同的 idx，
-        # 保证三者在空间上严格对应同一批探针点。
+        # 关键：所有 probe_* 字段必须使用完全相同的 idx，
+        # 保证在空间上严格对应同一批探针点。
         if self.num_probes is not None:
             n   = min(self.num_probes, len(probe_xyz))
             idx = np.random.choice(len(probe_xyz), size=n, replace=False)
-            probe_xyz    = probe_xyz[idx]
-            probe_target = probe_target[idx]
-            probe_grad   = probe_grad[idx]             # 与 probe_xyz 同步子采样
+            probe_xyz     = probe_xyz[idx]
+            probe_target  = probe_target[idx]
+            probe_grad    = probe_grad[idx]
+            probe_lambda2 = probe_lambda2[idx]
+            probe_delta_g = probe_delta_g[idx]
 
         # 构建 QM-QM 原子间边
         atom_edges = self._qm_to_graph(qm_positions)
@@ -75,8 +89,11 @@ class GraphConstructor(object):
             "atom_edges_displacement":  torch.zeros(len(atom_edges), 3, dtype=self.default_type),
             "probe_edges":              torch.tensor(probe_edges),
             "probe_edges_displacement": torch.zeros(len(probe_edges), 3, dtype=self.default_type),
-            "probe_target":             torch.tensor(probe_target, dtype=self.default_type),
-            "probe_grad":               torch.tensor(probe_grad,   dtype=self.default_type),  # [P, 3] 梯度（新增）
+            "probe_target":             torch.tensor(probe_target,  dtype=self.default_type),
+            "probe_grad":               torch.tensor(probe_grad,    dtype=self.default_type),  # [P, 3] 密度梯度
+            "probe_lambda2":            torch.tensor(probe_lambda2, dtype=self.default_type),  # [P]    λ₂（IGMH）
+            "probe_delta_g":            torch.tensor(probe_delta_g, dtype=self.default_type),  # [P]    δg_inter（IGMH）
+            "fragment_mask":             torch.tensor(qm_fragment_mask, dtype=torch.long),  # [N] IGMH 片段归属
             "num_nodes":                torch.tensor(len(qm_numbers)),
             "num_atom_edges":           torch.tensor(len(atom_edges)),
             "num_probes":               torch.tensor(len(probe_target)),

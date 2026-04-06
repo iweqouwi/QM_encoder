@@ -23,13 +23,16 @@ from src.data.graph_construction import GraphConstructor
     Datamodule (分发 DataLoader)
 
     HDF5 格式:
-        /<complex_key>/qm_positions  [N,3] float32   QM 区域原子坐标 (Å)
-        /<complex_key>/qm_numbers    [N]   int16     QM 区域原子序数
-        /<complex_key>/mm_positions  [M,3] float32   MM 区域原子坐标 (Å)
-        /<complex_key>/mm_charges    [M]   float32   MM 区域原子偏电荷
-        /<complex_key>/probe_xyz     [P,3] float32   探针点坐标 (Å)
-        /<complex_key>/probe_target  [P]   float32   探针处电子密度 (e/Å³)
-        /<complex_key>/probe_grad    [P,3] float32   探针处密度梯度 (e/Å⁴) [新增，可选]
+        /<complex_key>/qm_positions       [N,3] float32   QM 区域原子坐标 (Å)
+        /<complex_key>/qm_numbers         [N]   int16     QM 区域原子序数
+        /<complex_key>/qm_fragment_mask   [N]   int8      片段归属 0=配体 1=口袋 [可选，IGMH]
+        /<complex_key>/mm_positions       [M,3] float32   MM 区域原子坐标 (Å)
+        /<complex_key>/mm_charges         [M]   float32   MM 区域原子偏电荷
+        /<complex_key>/probe_xyz          [P,3] float32   探针点坐标 (Å)
+        /<complex_key>/probe_target       [P]   float32   探针处电子密度 (e/Å³)
+        /<complex_key>/probe_grad         [P,3] float32   探针处密度梯度 (e/Å⁴) [可选]
+        /<complex_key>/probe_lambda2      [P]   float32   Hessian 中间特征值 λ₂ (a.u.) [可选，IGMH]
+        /<complex_key>/probe_delta_g      [P]   float32   IGMH δg_inter 描述符 (e/Å⁴) [可选，IGMH]
 '''
 
 
@@ -239,16 +242,20 @@ class DensityDataHDF5(torch.utils.data.Dataset):
 
     HDF5 结构：
         /<complex_key>/
-            qm_positions  [N,3] float32   QM 区域原子坐标 (Å)
-            qm_numbers    [N]   int16     QM 区域原子序数
-            mm_positions  [M,3] float32   MM 区域原子坐标 (Å)
-            mm_charges    [M]   float32   MM 区域原子偏电荷
-            probe_xyz     [P,3] float32   探针点坐标 (Å)
-            probe_target  [P]   float32   探针处电子密度目标值 (e/Å³)
-            probe_grad    [P,3] float32   探针处电子密度梯度目标值 (e/Å⁴)  [可选，新字段]
+            qm_positions       [N,3] float32   QM 区域原子坐标 (Å)
+            qm_numbers         [N]   int16     QM 区域原子序数
+            qm_fragment_mask   [N]   int8      片段归属 (0=配体, 1=口袋) [可选，IGMH]
+            mm_positions       [M,3] float32   MM 区域原子坐标 (Å)
+            mm_charges         [M]   float32   MM 区域原子偏电荷
+            probe_xyz          [P,3] float32   探针点坐标 (Å)
+            probe_target       [P]   float32   探针处电子密度目标值 (e/Å³)
+            probe_grad         [P,3] float32   探针处电子密度梯度目标值 (e/Å⁴)  [可选]
+            probe_lambda2      [P]   float32   Hessian 中间特征值 λ₂ (a.u.)   [可选，IGMH]
+            probe_delta_g      [P]   float32   IGMH δg_inter 描述符 (e/Å⁴)   [可选，IGMH]
 
-    向后兼容：若 HDF5 文件中缺少 probe_grad（旧数据），
-    则自动用全零数组填充，不影响纯密度损失训练。
+    向后兼容：若 HDF5 文件中缺少可选字段（probe_grad / probe_lambda2 /
+    probe_delta_g / qm_fragment_mask），则自动用全零数组填充，
+    不影响仅密度损失训练。
     """
     def __init__(self, filepath, **kwargs):
         super().__init__(**kwargs)
@@ -269,26 +276,54 @@ class DensityDataHDF5(torch.utils.data.Dataset):
             grp = f[key]
             qm_positions = grp["qm_positions"][:]
             qm_numbers   = grp["qm_numbers"][:]
+
+            # qm_fragment_mask: 片段归属 [N]，0=配体(ligand)，1=口袋(pocket)
+            # 用于 IGMH 损失函数中的 Hirshfeld 分片计算。
+            # 旧 HDF5 无此字段时默认全 0（全部归为配体），此时 δg_pred=0。
+            if "qm_fragment_mask" in grp:
+                qm_fragment_mask = grp["qm_fragment_mask"][:]  # [N] int8
+            else:
+                qm_fragment_mask = np.zeros(len(qm_numbers), dtype=np.int8)
+
             mm_positions = grp["mm_positions"][:]
             mm_charges   = grp["mm_charges"][:]
             probe_xyz    = grp["probe_xyz"][:]
             probe_target = grp["probe_target"][:]
 
-            # 【向后兼容】probe_grad 为新增字段，旧 HDF5 文件可能不含此项。
-            # 若不存在则返回全零梯度，GraphConstructor 会将其透传给 graph_dict，
-            # 训练时若 lambda_mag=0 则此字段不参与损失计算，不影响结果。
+            # 【向后兼容】可选字段：旧 HDF5 文件可能不含以下项。
+            # 若不存在则返回全零，GraphConstructor 会将其透传给 graph_dict，
+            # 训练时对应损失权重为 0 即不参与损失计算，不影响结果。
+
+            # probe_grad: 密度梯度 [P, 3]，单位 e/Å⁴
             if "probe_grad" in grp:
-                probe_grad = grp["probe_grad"][:]          # [P, 3] float32，单位 e/Å⁴
+                probe_grad = grp["probe_grad"][:]
             else:
                 probe_grad = np.zeros((len(probe_target), 3), dtype=np.float32)
 
+            # probe_lambda2: Hessian 中间特征值 λ₂ [P]，原子单位 (a.u.)
+            # 用于 Y-branch IGMH 模型的 Branch B 色彩监督 L_color = MSE(C_pred, tanh(k·λ₂))
+            if "probe_lambda2" in grp:
+                probe_lambda2 = grp["probe_lambda2"][:]    # [P] float32
+            else:
+                probe_lambda2 = np.zeros(len(probe_target), dtype=np.float32)
+
+            # probe_delta_g: IGMH 片段间梯度对消描述符 δg_inter [P]，单位 e/Å⁴
+            # 用于 L_IGMH 的 NCI 掩码 M 定义及背景 hinge loss
+            if "probe_delta_g" in grp:
+                probe_delta_g = grp["probe_delta_g"][:]    # [P] float32
+            else:
+                probe_delta_g = np.zeros(len(probe_target), dtype=np.float32)
+
         return {
-            "qm_positions": qm_positions,
-            "qm_numbers":   qm_numbers,
-            "mm_positions": mm_positions,
-            "mm_charges":   mm_charges,
-            "probe_xyz":    probe_xyz,
-            "probe_target": probe_target,
-            "probe_grad":   probe_grad,   # [P, 3] 电子密度梯度（新增）
-            "metadata":     {"filename": key},
+            "qm_positions":      qm_positions,
+            "qm_numbers":        qm_numbers,
+            "qm_fragment_mask":  qm_fragment_mask,    # [N] 片段归属（IGMH）
+            "mm_positions":      mm_positions,
+            "mm_charges":    mm_charges,
+            "probe_xyz":     probe_xyz,
+            "probe_target":  probe_target,
+            "probe_grad":    probe_grad,       # [P, 3] 密度梯度
+            "probe_lambda2": probe_lambda2,    # [P]    λ₂ 特征值（IGMH）
+            "probe_delta_g": probe_delta_g,    # [P]    δg_inter 描述符（IGMH）
+            "metadata":      {"filename": key},
         }
