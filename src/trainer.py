@@ -113,7 +113,8 @@ class Trainer:
                 handlers=[logging.FileHandler(self.log_dir / "log.txt"), logging.StreamHandler()],
             )
 
-        self.model = DDP(self.model, device_ids=[self.local_rank])
+        # 【修改点】：开启 find_unused_parameters=True，允许部分网络分支在训练前期不参与梯度计算
+        self.model = DDP(self.model, device_ids=[self.local_rank], find_unused_parameters=True)
 
     def _load_checkpoint(self, checkpoint_path):
         checkpoint = torch.load(checkpoint_path, map_location=f"cuda:{self.local_rank}")
@@ -296,11 +297,16 @@ class Trainer:
                     )
                 continue
 
-            # ── 反向传播 & 梯度裁剪 & 参数更新 ──────────────────────────────
+            # ── 反向传播 & 梯度裁剪 & 参数更新, 损失函数的梯度也要进行裁剪──────────────────────────────
             loss.backward()
-            total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=10.0)
+            all_params = list(self.model.parameters()) + list(self.criterion.parameters())
+            total_norm = torch.nn.utils.clip_grad_norm_(all_params, max_norm=10.0)
             self.optimizer.step()
             self.scheduler.step()
+            # 【修改点】：硬核防御同方差坍塌，强行限制 s 的下限和上限
+            if hasattr(self.criterion, 'log_var'):
+                with torch.no_grad():
+                    self.criterion.log_var.clamp_(min=-8.0, max=10.0)
             self.step += 1
 
             # ── 课程阶段转换通知 ─────────────────────────────────────────────
@@ -589,8 +595,3 @@ class Trainer:
                 "partial":       batch["partial"][0],
                 "time":          time.time() - start_time + batch["load_time"][0],
             }
-
-
-
-
-

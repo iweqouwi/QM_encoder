@@ -298,21 +298,21 @@ class DensityDataHDF5(torch.utils.data.Dataset):
             if "probe_grad" in grp:
                 probe_grad = grp["probe_grad"][:]
             else:
-                probe_grad = np.zeros((len(probe_target), 3), dtype=np.float32)
+                raise ValueError(f"HDF5 文件 {self.filepath} 中缺少必需字段 'probe_grad'，无法用于密度梯度监督训练。请确保数据预处理阶段已正确计算并保存密度梯度目标值。")
 
             # probe_lambda2: Hessian 中间特征值 λ₂ [P]，原子单位 (a.u.)
             # 用于 Y-branch IGMH 模型的 Branch B 色彩监督 L_color = MSE(C_pred, tanh(k·λ₂))
             if "probe_lambda2" in grp:
                 probe_lambda2 = grp["probe_lambda2"][:]    # [P] float32
             else:
-                probe_lambda2 = np.zeros(len(probe_target), dtype=np.float32)
+                raise ValueError(f"HDF5 文件 {self.filepath} 中缺少必需字段 'probe_lambda2'，无法用于 IGMH 模型训练。请确保数据预处理阶段已正确计算并保存 λ₂ 特征值。")
 
             # probe_delta_g: IGMH 片段间梯度对消描述符 δg_inter [P]，单位 e/Å⁴
             # 用于 L_IGMH 的 NCI 掩码 M 定义及背景 hinge loss
             if "probe_delta_g" in grp:
                 probe_delta_g = grp["probe_delta_g"][:]    # [P] float32
             else:
-                probe_delta_g = np.zeros(len(probe_target), dtype=np.float32)
+                raise ValueError(f"HDF5 文件 {self.filepath} 中缺少必需字段 'probe_delta_g'，无法用于 IGMH 模型训练。请确保数据预处理阶段已正确计算并保存 δg_inter 描述符。")
 
         return {
             "qm_positions":      qm_positions,

@@ -391,10 +391,16 @@ class IGMHMultiTaskLoss(nn.Module):
         # L_total = Σ_k w_k(t) · (½·exp(-s_k)·L_k + ½·s_k)
         # w_k(t): 课程调度权重（0→1 线性渐入）
         # s_k:    可学习对数方差参数（自动平衡梯度量级）
-        s = self.log_var                                       # [4]
+        s = self.log_var        
+        # 动态权重掩码。如果某个分支的 loss 只是常数 0 (没有 requires_grad)，
+        # 则强制将该分支当步的课程权重设为 0，彻底切断优化器钻空子的途径。                            
         losses = torch.stack([loss_rho, loss_color, loss_grad, loss_igmh])
+        actual_w_color = w_color if loss_color.requires_grad else 0.0
+        actual_w_grad  = w_grad if loss_grad.requires_grad else 0.0
+        actual_w_igmh  = w_igmh if loss_igmh.requires_grad else 0.0
+
         phase_weights = torch.tensor(
-            [1.0, w_color, w_grad, w_igmh],
+            [1.0, actual_w_color, actual_w_grad, actual_w_igmh],
             device=s.device, dtype=s.dtype,
         )
 

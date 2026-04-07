@@ -13,10 +13,10 @@
 #   L_IGMH:  精确 Hirshfeld 分片 δg 损失（ProMolecularField GPU 计算）
 #
 # 启动命令（单机多卡）：
-#   nohup python -u src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml > train.log 2>&1 &
+#   nohup python -u src/train_qmmm.py --config configs/train_IGMH_painn_config.yaml > train.log 2>&1 &
 #
 # 断点续训：
-#   nohup python -u src/train_qmmm.py --config configs/train_deepdft_painn_config.yaml \
+#   nohup python -u src/train_qmmm.py --config configs/train_IGMH_painn_config.yaml \
 #     --checkpoint results/deepdft_painn_igmh/checkpoint.pt > train.log 2>&1 &
 # =============================================================================
 
@@ -41,7 +41,7 @@ steps: 1000000
 # 数据配置（与 PaiNNQMEncoder 完全共用同一数据管道）
 # =============================================================================
 data:
-  data_root: "/home/hk/project/Augmented_hdf5"   # HDF5 数据根目录
+  data_root: "/home/hk/project/Hdf5/Dataset_hdf5"   # HDF5 数据根目录
 
   batch_size: 2
 
@@ -104,8 +104,8 @@ loss:
   compute_probe_grad: true
 
   # ── Branch B 色彩监督 ─────────────────────────────────────────────────────
-  k_tanh: 30.0              # tanh 平滑系数 k (1/a.u.)
-                            # 推导：k = 2.0 / λ₉₅，λ₉₅ ≈ 0.065 a.u.
+  k_tanh: 35.0              # tanh 平滑系数 k (1/a.u.)
+                            # 推导：k = 2.0 / λ₉₅，λ₉₅ ≈ 0.0567 a.u.
                             # 95% 正常 NCI 交互在 tanh 饱和区内获得纯色映射
 
   # ── 相对梯度损失 (L_∇ρ = L_mag + α·L_dir) ──────────────────────────────
