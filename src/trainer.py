@@ -337,10 +337,6 @@ class Trainer:
                             f" L_color={loss_dict['loss_color'].item():.4f}"
                             f" L_grad={loss_dict['loss_grad'].item():.4f}"
                             f" L_igmh={loss_dict['loss_igmh'].item():.4f}"
-                            f" | sigma: {loss_dict['sigma_rho'].item():.2f}"
-                            f"/{loss_dict['sigma_color'].item():.2f}"
-                            f"/{loss_dict['sigma_grad'].item():.2f}"
-                            f"/{loss_dict['sigma_igmh'].item():.2f}"
                             f" | gnorm={total_norm.item():.2f}"
                             f" lr={last_lr:.1e}"
                         )

@@ -274,6 +274,10 @@ class IGMHMultiTaskLoss(nn.Module):
         phase2_end: int = 15000,
         # STO 自由原子参数文件
         sto_h5_path: Optional[str] = None,
+        w_rho: float = 1.0,
+        w_color: float = 0.0,
+        w_grad: float = 1.0,
+        w_igmh: float = 1.0,
     ):
         super().__init__()
 
@@ -292,10 +296,15 @@ class IGMHMultiTaskLoss(nn.Module):
         # ── Huber 损失（逐元素，reduction='none'，由本类自行掩码）─────────
         self._huber = nn.HuberLoss(reduction="none", delta=huber_delta)
 
+        # 👇 【新增】保存固定权重
+        self.w_rho = w_rho
+        self.w_color = w_color
+        self.w_grad = w_grad
+        self.w_igmh = w_igmh
+
         # ── 同方差不确定性加权：4 个可学习的对数方差参数 ────────────────────
         # s_k = log(σ_k²)，初始化为 0 → σ² = 1 → 初始权重 = 0.5
         # 命名：s_rho, s_color, s_grad, s_igmh
-        self.log_var = nn.Parameter(torch.zeros(4))
 
         # ── 前分子密度场计算模块（精确 IGMH δg 计算所必需）────────────────
         # 若未提供 sto_h5_path，L_IGMH 将完全禁用
@@ -387,44 +396,30 @@ class IGMHMultiTaskLoss(nn.Module):
                 target_delta_g, valid_mask, input_dict
             )
 
-        # ── 同方差不确定性加权 + 课程乘子 ──────────────────────────────────
-        # L_total = Σ_k w_k(t) · (½·exp(-s_k)·L_k + ½·s_k)
-        # w_k(t): 课程调度权重（0→1 线性渐入）
-        # s_k:    可学习对数方差参数（自动平衡梯度量级）
-        s = self.log_var        
-        # 动态权重掩码。如果某个分支的 loss 只是常数 0 (没有 requires_grad)，
-        # 则强制将该分支当步的课程权重设为 0，彻底切断优化器钻空子的途径。                            
-        losses = torch.stack([loss_rho, loss_color, loss_grad, loss_igmh])
-        actual_w_color = w_color if loss_color.requires_grad else 0.0
-        actual_w_grad  = w_grad if loss_grad.requires_grad else 0.0
-        actual_w_igmh  = w_igmh if loss_igmh.requires_grad else 0.0
+        # ── 直接使用固定权重融合 ──────────────────────────────────
+        # 将传入的固定权重与当前的课程权重（如果阶段设为0则恒为1）相乘
+        actual_w_rho   = self.w_rho
+        actual_w_color = self.w_color * w_color if loss_color.requires_grad else 0.0
+        actual_w_grad  = self.w_grad * w_grad if loss_grad.requires_grad else 0.0
+        actual_w_igmh  = self.w_igmh * w_igmh if loss_igmh.requires_grad else 0.0
 
-        phase_weights = torch.tensor(
-            [1.0, actual_w_color, actual_w_grad, actual_w_igmh],
-            device=s.device, dtype=s.dtype,
-        )
-
-        # 核心加权公式：phase_weight * (0.5 * exp(-s_k) * L_k + 0.5 * s_k)
-        weighted = phase_weights * (0.5 * torch.exp(-s) * losses + 0.5 * s)
-        total = weighted.sum()
+        total = (actual_w_rho * loss_rho + 
+                 actual_w_color * loss_color + 
+                 actual_w_grad * loss_grad + 
+                 actual_w_igmh * loss_igmh)
 
         if as_dict:
-            # 导出各分项原始值（未加权）和学习到的 σ 值，便于 TensorBoard 监控
-            with torch.no_grad():
-                sigma = torch.exp(0.5 * s)   # σ_k = exp(s_k / 2)
             return {
                 "loss":         total,
                 "loss_rho":     loss_rho.detach(),
                 "loss_color":   loss_color.detach(),
                 "loss_grad":    loss_grad.detach(),
                 "loss_igmh":    loss_igmh.detach(),
-                "sigma_rho":    sigma[0].detach(),
-                "sigma_color":  sigma[1].detach(),
-                "sigma_grad":   sigma[2].detach(),
-                "sigma_igmh":   sigma[3].detach(),
-                "w_grad":       torch.tensor(w_grad),
-                "w_color":      torch.tensor(w_color),
-                "w_igmh":       torch.tensor(w_igmh),
+                # 传回实际使用的权重，方便在 Trainer 中打印
+                "w_rho":        torch.tensor(actual_w_rho),
+                "w_color":      torch.tensor(actual_w_color),
+                "w_grad":       torch.tensor(actual_w_grad),
+                "w_igmh":       torch.tensor(actual_w_igmh),
             }
         return total
 
@@ -694,6 +689,5 @@ class IGMHMultiTaskLoss(nn.Module):
             f"  dg_threshold={self.dg_threshold}, dg_safe_margin={self.dg_safe_margin},\n"
             f"  phase1_end={self.phase1_end}, phase2_end={self.phase2_end},\n"
             f"  promolecular={promol_info},\n"
-            f"  log_var={self.log_var.data.tolist()}\n"
             f")"
         )

@@ -222,6 +222,11 @@ def train_worker(rank: int, cfg: dict, env: dict):
         phase1_end     = l.get("phase1_end",     5000),
         phase2_end     = l.get("phase2_end",     15000),
         sto_h5_path    = l.get("sto_h5_path",    None),
+        # 👇 【调试】读取固定权重配置
+        w_rho          = l.get("w_rho"),
+        w_color        = l.get("w_color"),
+        w_grad         = l.get("w_grad"),
+        w_igmh         = l.get("w_igmh"),
     )
 
     # 梯度联合监督开关：启用后 Trainer 通过 autograd 计算 ∇log(ρ̂)，
@@ -248,15 +253,15 @@ def train_worker(rank: int, cfg: dict, env: dict):
     )
     scheduler_config = cfg.get("scheduler", {}) 
     scheduler = PowerDecayScheduler(optimizer, 
-        alpha=scheduler_config.get("alpha", 0.4), 
-        beta=scheduler_config.get("beta", 100000)
+        alpha=scheduler_config.get("alpha"), 
+        beta=scheduler_config.get("beta")
     )
 
     # ── 激活检查点 / OOM 防护阈值 ──────────────────────────────────────────────
     # 从 YAML memory 节读取；若缺省则沿用 Trainer 默认值（120 QM / 600 MM）。
     mem_cfg = cfg.get("memory", {})
-    ckpt_atom_thresh = mem_cfg.get("checkpoint_atom_threshold", 300)
-    ckpt_mm_thresh   = mem_cfg.get("checkpoint_mm_threshold",   600)
+    ckpt_atom_thresh = mem_cfg.get("checkpoint_atom_threshold")
+    ckpt_mm_thresh   = mem_cfg.get("checkpoint_mm_threshold")
 
     trainer = Trainer(
         model                      = model,

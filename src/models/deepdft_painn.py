@@ -268,9 +268,9 @@ class DeepDFTProbeReadout(nn.Module):
         # 3 层 MLP（较深较宽），承载空间 Autograd
         # ────────────────────────────────────────────────────────────────────
         self.head_density = nn.Sequential(
-            nn.Linear(F_dim, F_dim),
+            nn.Linear(F_dim, 2 * F_dim),
             nn.SiLU(),
-            nn.Linear(F_dim, F_dim),
+            nn.Linear(2 * F_dim, F_dim),
             nn.SiLU(),
             nn.Linear(F_dim, 1),
         )
@@ -280,12 +280,11 @@ class DeepDFTProbeReadout(nn.Module):
         # ────────────────────────────────────────────────────────────────────
         # Branch B：平滑符号场 C_pred ∈ [-1, 1]
         # 2 层 MLP + Tanh（较浅较窄），不承载空间 Autograd
-        # F → F//2 → 1 → Tanh，使容量与任务复杂度匹配
         # ────────────────────────────────────────────────────────────────────
         self.head_color = nn.Sequential(
-            nn.Linear(F_dim, F_dim // 2),
+            nn.Linear(F_dim, F_dim),
             nn.SiLU(),
-            nn.Linear(F_dim // 2, 1),
+            nn.Linear(F_dim, 1),
             nn.Tanh(),
         )
 
