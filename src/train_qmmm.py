@@ -39,11 +39,11 @@ from src.models.scheduler import PowerDecayScheduler
 
 
 # =============================================================================
-# 辅助函数：自动检测空闲 GPU
+# 辅助函数：自动检测空闲 GPU (优先选择空余显存最大的)
 # =============================================================================
 def get_free_gpus(num_required: int, max_memory_usage: int = 2048) -> list:
     """
-    使用 nvidia-smi 查询空闲 GPU。
+    使用 nvidia-smi 查询空闲 GPU，并按照空余显存从大到小优先选择。
     
     Args:
         num_required: 需要的 GPU 数量
@@ -53,24 +53,42 @@ def get_free_gpus(num_required: int, max_memory_usage: int = 2048) -> list:
         包含物理 GPU 索引的字符串列表
     """
     try:
-        # 获取所有 GPU 的索引和显存使用情况
+        # 增加 memory.free 的查询
         smi_output = subprocess.check_output(
-            ['nvidia-smi', '--query-gpu=index,memory.used', '--format=csv,nounits,noheader'],
+            ['nvidia-smi', '--query-gpu=index,memory.used,memory.free', '--format=csv,nounits,noheader'],
             encoding='utf-8'
         )
-        free_gpus = []
-        for line in smi_output.strip().split('\n'):
-            idx, mem = line.split(',')
-            if int(mem.strip()) < max_memory_usage:
-                free_gpus.append(idx.strip())
         
-        if len(free_gpus) < num_required:
+        available_gpus = []
+        for line in smi_output.strip().split('\n'):
+            if not line.strip():
+                continue
+                
+            # 解析：索引, 已用显存, 空闲显存
+            idx, mem_used, mem_free = [x.strip() for x in line.split(',')]
+            
+            # 筛选符合"空闲"标准的 GPU
+            if int(mem_used) < max_memory_usage:
+                available_gpus.append({
+                    'index': idx,
+                    'free_mem': int(mem_free)
+                })
+        
+        # 核心修改：根据空闲显存 (free_mem) 进行降序排序 (从大到小)
+        available_gpus.sort(key=lambda x: x['free_mem'], reverse=True)
+        
+        if len(available_gpus) < num_required:
+            found_indices = [g['index'] for g in available_gpus]
             raise RuntimeError(
-                f"需要 {num_required} 张空闲 GPU，但只找到 {len(free_gpus)} 张符合条件 (<{max_memory_usage}MB) "
-                f"的 GPU。空闲列表: {free_gpus}"
+                f"需要 {num_required} 张空闲 GPU，但只找到 {len(available_gpus)} 张符合条件 (<{max_memory_usage}MB) "
+                f"的 GPU。空闲列表: {found_indices}"
             )
         
-        return free_gpus[:num_required]
+        # 截取前 num_required 个显存最大的 GPU 的索引
+        selected_gpus = [g['index'] for g in available_gpus[:num_required]]
+        
+        return selected_gpus
+        
     except Exception as e:
         raise RuntimeError(f"检测空闲 GPU 失败，请检查 nvidia-smi 是否可用: {e}")
 
@@ -241,8 +259,6 @@ def train_worker(rank: int, cfg: dict, env: dict):
             print(f"  ↳ IGMH ProMolecularField 已加载 STO 参数")
 
     o = cfg["optimizer"]
-    # 将模型参数和损失函数可学习参数（log_var 同方差不确定性权重）一起优化。
-    # criterion.parameters() 包含 4 个 log_var 标量，必须参与梯度下降。
     all_params = list(model.parameters()) + list(criterion.parameters())
     optimizer = torch.optim.AdamW(
         all_params,

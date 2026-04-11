@@ -1,0 +1,131 @@
+# =============================================================================
+# Y-Branch IGMH DeepDFT PaiNN — Round 2: MM 静电场注入训练
+# 基于 Round 1 (无 MM, 500K steps, NMAPE=1.83) 的经验调整
+#
+# 变更点 (vs train_IGMH_painn_config.yaml):
+#   1. 从头训练（checkpoint_path: null）
+#   2. 新日志/检查点目录: results/deepdft_painn_igmh_mm
+#   3. 训练步数 600K（Round 1 在 300K 后 plateau，但 MM 信号需额外学习时间）
+#   4. LR 衰减放缓: beta 100K → 150K（给更多高 LR 时间适应新 MM 特征）
+#   5. batch_size=2（MM 原子平均 6K，Coulomb O(N_QM×N_MM) 显存压力大）
+#   6. MM OOM 检查点阈值 15K（14% 样本 MM>10K，提前触发检查点）
+#
+# 启动命令：
+#   nohup python -u src/train_qmmm.py --config configs/train_IGMH_painn_mm_config.yaml > train_mm.log 2>&1 &
+#   nohup python -u src/train_qmmm.py --checkpoint results/deepdft_painn_igmh_mm/checkpoint.pt --config configs/train_IGMH_painn_mm_config.yaml > train_mm.log 2>&1 & 
+# =============================================================================
+
+seed: 42
+
+# ── 分布式训练 (DDP) ──────────────────────────────────────────────────────────
+nprocs: 3
+nnodes: 1
+master_port: 29502         
+gpu_memory_threshold_mb: 40960   # 20GB 显存阈值
+
+# ── 日志与检查点 ──────────────────────────────────────────────────────────────
+log_dir: "results/deepdft_painn_igmh_mm"
+checkpoint_path: null      # 从头训练
+log_steps: 50
+
+# ── 训练步数 ──────────────────────────────────────────────────────────────────
+steps: 1000000
+
+# =============================================================================
+# 数据配置
+# =============================================================================
+data:
+  data_root: "/home/hk/project/Hdf5/Dataset_hdf5"
+
+  # Round 1 用 bs=2，但 MM 原子 Coulomb 计算 O(N_QM×N_MM) 显存开销大
+  batch_size: 2
+
+  train_probes: 4000
+  val_probes:   8000
+  test_probes:  8000
+
+  val_frac: 0.01
+  split_file: null
+
+  train_workers: 8
+  val_workers:   2
+  pin_memory: false
+
+# =============================================================================
+# 图构建
+# =============================================================================
+graph:
+  cutoff: 4.0
+
+# =============================================================================
+# 模型超参数 (与 Round 1 完全一致)
+# =============================================================================
+model:
+  backend: "deepdft_painn"
+
+  deepdft_painn:
+    num_interactions: 3
+    hidden_size: 128
+    distance_embedding_size: null
+    output_bias_init: -6.10
+    mm_eps: 1.0e-8
+
+# =============================================================================
+# 损失函数 (IGMHMultiTaskLoss)
+# 四分项多任务损失 + 固定权重 + 课程学习调度
+# =============================================================================
+loss:
+  eps: 1.0e-8
+  huber_delta: 0.1
+
+  compute_probe_grad: true
+
+  k_tanh: 35.0
+
+  alpha_dir: 0.5
+
+  # IGMH 空间掩码阈值 (与 Round 1 一致)
+  rho_min: 0.000675 # 对应于 0.0001 a.u.
+  rho_max: 1.012 # 对应于 0.15 a.u.
+  dg_threshold: 0.02552 # 对应于bohr 0.002
+  dg_safe_margin: 0.02552 # 同 dg_threshold，提供安全边距避免数值不稳定
+
+  # 课程学习调度 (与 Round 1 一致)
+  phase1_end: 5000
+  phase2_end: 20000
+
+  # 固定权重
+  w_rho: 40.0
+  w_color: 0.5
+  w_grad: 1.0
+  w_igmh: 1.0
+
+  sto_h5_path: "/home/hk/project/visual_IGMH/free_atom_sto.h5"
+
+# =============================================================================
+# 优化器 (AdamW)
+# =============================================================================
+optimizer:
+  lr: 5.0e-4
+  weight_decay: 0.0
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+
+# =============================================================================
+# 学习率调度器
+# lr_t = lr_0 × alpha^(t/beta)
+# Round 1: alpha=0.4, beta=100K → 300K 时 lr=3.2e-5
+# Round 2: beta=150K → 300K 时 lr=1e-4（更缓慢衰减，给 MM 特征更多学习时间）
+# =============================================================================
+scheduler:
+  beta: 150000
+  alpha: 0.4
+
+# =============================================================================
+# 激活检查点 / OOM 防护
+# MM 原子数: mean=6K, p90=12K, p95=15K, max=40K
+# 降低 MM 阈值，让更多大体系触发检查点
+# =============================================================================
+memory:
+  checkpoint_atom_threshold: 100
+  checkpoint_mm_threshold:   6000

@@ -52,8 +52,13 @@ class GraphConstructor(object):
         mm_positions = data_dict["mm_positions"].astype(np.float32)   # [M, 3]
         mm_charges   = data_dict["mm_charges"].astype(np.float32)     # [M]
         probe_xyz    = data_dict["probe_xyz"].astype(np.float32)      # [P, 3]
-        probe_target = data_dict["probe_target"].astype(np.float32)   # [P]
-
+        # probe_target = data_dict["probe_target"].astype(np.float32)   # [P]
+        # 改成这样（兼容有标签的训练和无标签的推理）：
+        if "probe_target" in data_dict:
+            probe_target = data_dict["probe_target"].astype(np.float32)
+        else:
+        # 如果没有提供，就自动生成全 0 矩阵防止 DataLoader 报错
+            probe_target = np.zeros(data_dict["probe_xyz"].shape[0], dtype=np.float32)
         # 【可选字段】读取梯度/IGMH 字段，若 data_dict 中不存在则退化为全零（兼容旧数据）
         probe_grad    = data_dict.get("probe_grad", np.zeros((len(probe_target), 3), dtype=np.float32))
         probe_grad    = probe_grad.astype(np.float32)                      # [P, 3] e/Å⁴

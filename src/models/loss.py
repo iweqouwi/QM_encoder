@@ -3,7 +3,7 @@ Y-Branch IGMH 多任务损失函数（含精确 Hirshfeld 分片 δg 计算）
 ================================================================
 
 为 Y 型 IGMH 多任务网络设计的统一损失函数，包含四个物理约束分项、
-基于同方差不确定性的自适应加权、课程学习式的阶段调度、以及
+固定权重 + 课程学习式的阶段调度、以及
 基于 STO 自由原子密度的精确 IGMH δg 计算模块。
 
 四个损失分项（对应文档第 3 节）：
@@ -32,10 +32,6 @@ Y-Branch IGMH 多任务损失函数（含精确 Hirshfeld 分片 δg 计算）
       与 visual_IGMH 项目的 compute_igmh_dg_inter() 公式完全一致。
       - 前景精聚焦 L_fg: 在 NCI 掩码 M 内 MAE(|∇ρ_pred|, |∇ρ_true|)
       - 背景假阳性抑制 L_bg: 在 ¬M 中 hinge(δg_pred - margin)
-
-自适应加权（附录第 1 节 — Kendall et al., 2018）：
-  L_total = Σ_k λ_k(t) · (½·exp(-s_k)·L_k + ½·s_k)
-  其中 s_k = log(σ_k²) 为可学习参数，自动平衡各分项梯度量级。
 
 课程调度（附录第 2 节）：
   Phase 1 (0 ~ T₁): 仅 L_ρ（建立密度基础认知）
@@ -226,7 +222,7 @@ class IGMHMultiTaskLoss(nn.Module):
     Y-Branch IGMH 四分项多任务损失函数。
 
     四个损失分项：L_ρ、L_color、L_∇ρ、L_IGMH
-    搭配同方差不确定性自适应加权 + 课程学习阶段调度。
+    搭配固定权重 + 课程学习阶段调度。
 
     Args:
         # ── 数值稳定 ──────────────────────────────────────────────────
@@ -296,15 +292,11 @@ class IGMHMultiTaskLoss(nn.Module):
         # ── Huber 损失（逐元素，reduction='none'，由本类自行掩码）─────────
         self._huber = nn.HuberLoss(reduction="none", delta=huber_delta)
 
-        # 👇 【新增】保存固定权重
+        # ── 固定权重 ──────────────────────────────────────────────────────────
         self.w_rho = w_rho
         self.w_color = w_color
         self.w_grad = w_grad
         self.w_igmh = w_igmh
-
-        # ── 同方差不确定性加权：4 个可学习的对数方差参数 ────────────────────
-        # s_k = log(σ_k²)，初始化为 0 → σ² = 1 → 初始权重 = 0.5
-        # 命名：s_rho, s_color, s_grad, s_igmh
 
         # ── 前分子密度场计算模块（精确 IGMH δg 计算所必需）────────────────
         # 若未提供 sto_h5_path，L_IGMH 将完全禁用

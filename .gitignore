@@ -21,7 +21,7 @@ outputs/
 multirun/
 lightning_logs/
 LLSUB*
-
+igmh_nn_output/*
 # slurm logs
 
 # Byte-compiled / optimized / DLL files

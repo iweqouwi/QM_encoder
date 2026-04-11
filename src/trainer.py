@@ -58,7 +58,7 @@ class Trainer:
         self.optimizer   = optimizer
         self.scheduler   = scheduler
 
-        # 将损失函数移至 GPU（其 log_var 参数和 ProMolecularField STO buffers 需要在 GPU 上）
+        # 将损失函数移至 GPU（ProMolecularField STO buffers 需要在 GPU 上）
         self.criterion = criterion.to(self.local_rank)
 
         # 是否需要对探针坐标求导（用于梯度联合监督损失）
@@ -121,7 +121,7 @@ class Trainer:
         if "pytorch-lightning_version" in checkpoint: return self._load_checkpoint_legacy(checkpoint)
         self.model.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
-        # 恢复损失函数状态（log_var 可学习参数 + ProMolecularField buffers）
+        # 恢复损失函数状态（ProMolecularField buffers）
         if "criterion" in checkpoint:
             self.criterion.load_state_dict(checkpoint["criterion"])
         self.start_epoch = checkpoint["epoch"]
@@ -143,7 +143,7 @@ class Trainer:
             "epoch": epoch,
             "step": self.step,
             "model": self.model.module.state_dict(),
-            "criterion": self.criterion.state_dict(),  # log_var + ProMolecularField buffers
+            "criterion": self.criterion.state_dict(),  # ProMolecularField buffers
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
             "best_nmape": self.best_nmape,
@@ -303,10 +303,6 @@ class Trainer:
             total_norm = torch.nn.utils.clip_grad_norm_(all_params, max_norm=10.0)
             self.optimizer.step()
             self.scheduler.step()
-            # 【修改点】：硬核防御同方差坍塌，强行限制 s 的下限和上限
-            if hasattr(self.criterion, 'log_var'):
-                with torch.no_grad():
-                    self.criterion.log_var.clamp_(min=-8.0, max=10.0)
             self.step += 1
 
             # ── 课程阶段转换通知 ─────────────────────────────────────────────
@@ -374,56 +370,187 @@ class Trainer:
 
     @torch.no_grad()
     def _valid_epoch(self):
-        total_nmape, total_count = 0.0, 0
-        # 【多卡修复】绕过 DDP wrapper 直接调用底层模型：
-        # 验证时无需梯度同步，用 .module 避免触发 DDP reducer 钩子，
-        # 防止 forward-without-backward 在某些 PyTorch 版本下污染下一轮训练状态。
+        """
+        验证阶段：计算多维度评估指标。
+
+        指标概览：
+          1. NMAPE_rho  — 电子密度积分归一化 MAE (%)
+          2. NMAE_grad  — 密度梯度幅度相对 MAE (%)
+          3. NMAE_color — 颜色 (sign(λ₂)) 预测 MAE
+          4. NMAE_igmh  — IGMH δg_inter 前景区域 MAE (e/Å⁴)
+          5. IGMH_acc   — IGMH 前景/背景二分类正确率 (%)
+        """
         _infer_model = self.model.module if hasattr(self.model, "module") else self.model
+        device = self.local_rank
+
+        # ── 累加器（全部为标量 tensor，方便 all_reduce）──────────────────────
+        acc = {k: torch.tensor(0.0, device=device) for k in [
+            "nmape_rho_num", "nmape_rho_den",         # ρ NMAPE
+            "grad_mae_sum", "grad_ref_sum",            # ∇ρ NMAE
+            "color_ae_sum", "color_count",             # color MAE
+            "igmh_fg_mae_sum", "igmh_fg_count",       # IGMH 前景 MAE
+            "igmh_cls_correct", "igmh_cls_total",      # IGMH 分类准确率
+        ]}
+        total_count = torch.tensor(0.0, device=device)  # 样本数（用于 NMAPE）
+
+        # 获取损失函数中的 IGMH 阈值和 ProMolecularField
+        crit = self.criterion
+        has_igmh = (hasattr(crit, "promolecular") and crit.promolecular is not None)
 
         for batch in self.valid_dl:
             batch = self._to_device(batch)
-            output = _infer_model(batch)
 
-            # 兼容 Y-Branch dict 输出和旧后端 tensor 输出
-            log_preds = output["log_rho"] if isinstance(output, dict) else output
-            log_preds = torch.clamp(log_preds, max=0.0)
-            preds = torch.exp(log_preds) # 将 log(ρ) 转换回物理空间的 ρ 进行评估
+            # ── 前向传播（需要 autograd 以获取 ∇log(ρ̂)）──────────────────────
+            probe_xyz = batch["probe_xyz"].detach().requires_grad_(True)
+            batch["probe_xyz"] = probe_xyz
 
-            # 【修复】：生成 valid_mask 过滤掉 Padding (小于 1e-12 的填充点)
-            target = batch["probe_target"]
-            valid_mask = (target.abs() > 1e-12).float()
-            
-            # 使用 valid_mask 将 Padding 位置的预测误差屏蔽
-            diff = (target - preds) * valid_mask
-            
-            # 分母计算也仅针对有效目标值，并防止除零
-            target_sum = torch.abs(target * valid_mask).sum(dim=1)
-            target_sum = torch.clamp(target_sum, min=1e-8)
-            
-            nmape = torch.abs(diff).sum(dim=1) / target_sum * 100.
-            
-            total_count += nmape.shape[0]
-            total_nmape += nmape.sum(0)
+            with torch.enable_grad():
+                output = _infer_model(batch)
+                log_preds = output["log_rho"] if isinstance(output, dict) else output
+                pred_color = output.get("color") if isinstance(output, dict) else None
 
-        # 【多卡修复】all-reduce 汇总各卡指标，计算全局验证 NMAPE。
-        # 注意：所有 GPU 必须同时调用 all_reduce（collective 操作），
-        # 即使当前 GPU 的 val 分区为空也需参与（用零张量占位）。
+                # ∇log(ρ̂) w.r.t. probe_xyz
+                pred_grad = torch.autograd.grad(
+                    outputs=log_preds.sum(), inputs=probe_xyz,
+                    create_graph=False,
+                )[0]  # [B, P, 3]
+
+            # ── 公共掩码 ──────────────────────────────────────────────────────
+            target_rho = batch["probe_target"]                      # [B, P]
+            valid_mask = (target_rho.abs() > 1e-12)                 # [B, P]
+            valid_f = valid_mask.float()
+
+            # ── (1) NMAPE_rho ─────────────────────────────────────────────────
+            log_preds_c = torch.clamp(log_preds.detach(), max=0.0)
+            preds_rho = torch.exp(log_preds_c)
+            rho_ae = (torch.abs(target_rho - preds_rho) * valid_f).sum()
+            rho_ref = (torch.abs(target_rho) * valid_f).sum()
+            acc["nmape_rho_num"] += rho_ae
+            acc["nmape_rho_den"] += rho_ref
+            total_count += target_rho.shape[0]
+
+            # ── (2) NMAE_grad ─────────────────────────────────────────────────
+            target_grad = batch.get("probe_grad")                   # [B, P, 3]
+            if target_grad is not None and target_grad.abs().sum() > 0:
+                # 物理梯度: ∇ρ_pred = ρ_pred · ∇log(ρ̂)
+                rho_pred = torch.exp(log_preds.detach().clamp(min=-30.0, max=5.0))
+                grad_phys_pred = rho_pred.unsqueeze(-1) * pred_grad.detach()
+                pred_norm = torch.norm(grad_phys_pred, dim=-1)      # [B, P]
+                true_norm = torch.norm(target_grad, dim=-1)         # [B, P]
+                grad_ae = (torch.abs(pred_norm - true_norm) * valid_f).sum()
+                grad_ref = (true_norm * valid_f).sum()
+                acc["grad_mae_sum"] += grad_ae
+                acc["grad_ref_sum"] += grad_ref
+
+            # ── (3) NMAE_color ────────────────────────────────────────────────
+            target_lambda2 = batch.get("probe_lambda2")             # [B, P]
+            if pred_color is not None and target_lambda2 is not None and target_lambda2.abs().sum() > 0:
+                color_target = torch.tanh(crit.k_tanh * target_lambda2)
+                color_ae = (torch.abs(pred_color.detach() - color_target) * valid_f).sum()
+                n_valid_color = valid_f.sum().clamp(min=1.0)
+                acc["color_ae_sum"] += color_ae
+                acc["color_count"] += n_valid_color
+
+            # ── (4)(5) IGMH：前景 MAE + 前景/背景分类准确率 ──────────────────
+            target_delta_g = batch.get("probe_delta_g")             # [B, P]
+            if (has_igmh
+                    and target_delta_g is not None
+                    and target_delta_g.abs().sum() > 0
+                    and target_grad is not None):
+
+                # 真实前景/背景掩码（与 loss._loss_igmh 一致）
+                fg_mask_true = (
+                    valid_mask
+                    & (target_rho > crit.rho_min)
+                    & (target_rho < crit.rho_max)
+                    & (target_delta_g > crit.dg_threshold)
+                )
+                bg_mask_true = valid_mask & (~fg_mask_true)
+
+                # 需要 ProMolecularField 计算 δg_pred
+                with torch.no_grad():
+                    rho_pro, grad_pro, rho_lig, G_lig = crit.promolecular(
+                        batch["probe_xyz"], batch["atom_xyz"], batch["nodes"],
+                        batch["fragment_mask"], batch["num_nodes"], batch["num_probes"],
+                    )
+
+                has_two = (rho_pro - rho_lig).abs().sum() > 1e-12
+                if has_two:
+                    rho_pred = torch.exp(log_preds.detach().clamp(-30.0, 5.0))
+                    grad_phys_pred = rho_pred.unsqueeze(-1) * pred_grad.detach()
+                    grad_pred_norm = torch.norm(grad_phys_pred, dim=-1)
+
+                    safe_rho_pro = rho_pro.clamp(min=crit.eps)
+                    H_lig = rho_lig / safe_rho_pro
+                    rho_ratio = rho_pred / safe_rho_pro
+
+                    grad_lig_pred = (
+                        H_lig.unsqueeze(-1) * grad_phys_pred
+                        - rho_ratio.unsqueeze(-1) * G_lig
+                        + (rho_ratio * H_lig).unsqueeze(-1) * grad_pro
+                    )
+                    rho_poc = rho_pro - rho_lig
+                    G_poc = grad_pro - G_lig
+                    H_poc = rho_poc / safe_rho_pro
+                    grad_poc_pred = (
+                        H_poc.unsqueeze(-1) * grad_phys_pred
+                        - rho_ratio.unsqueeze(-1) * G_poc
+                        + (rho_ratio * H_poc).unsqueeze(-1) * grad_pro
+                    )
+
+                    dg_pred = (
+                        torch.norm(grad_lig_pred, dim=-1)
+                        + torch.norm(grad_poc_pred, dim=-1)
+                        - grad_pred_norm
+                    ).clamp(min=0.0)
+
+                    # (4) 前景 δg MAE
+                    n_fg = fg_mask_true.float().sum().clamp(min=1.0)
+                    fg_mae = (torch.abs(dg_pred - target_delta_g) * fg_mask_true.float()).sum()
+                    acc["igmh_fg_mae_sum"] += fg_mae
+                    acc["igmh_fg_count"] += n_fg
+
+                    # (5) 分类准确率：预测 δg > dg_threshold 为前景
+                    fg_pred_mask = (dg_pred > crit.dg_threshold)
+                    correct_fg = (fg_pred_mask & fg_mask_true).float().sum()
+                    correct_bg = ((~fg_pred_mask) & bg_mask_true).float().sum()
+                    cls_total = (fg_mask_true.float().sum() + bg_mask_true.float().sum())
+                    acc["igmh_cls_correct"] += (correct_fg + correct_bg)
+                    acc["igmh_cls_total"] += cls_total
+
+        # ── 多卡 all-reduce ───────────────────────────────────────────────────
         if torch.distributed.is_initialized():
-            if not isinstance(total_nmape, torch.Tensor):
-                total_nmape = torch.tensor(float(total_nmape), device=self.local_rank)
-            total_nmape = total_nmape.to(self.local_rank)
-            total_count_t = torch.tensor(float(total_count), device=self.local_rank)
-            torch.distributed.all_reduce(total_nmape, op=torch.distributed.ReduceOp.SUM)
-            torch.distributed.all_reduce(total_count_t, op=torch.distributed.ReduceOp.SUM)
-            total_count = total_count_t.item()
+            for v in acc.values():
+                torch.distributed.all_reduce(v, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(total_count, op=torch.distributed.ReduceOp.SUM)
 
-        nmape = total_nmape / total_count
-        if len(nmape.shape):  # add spin metrics
-            return {
-                "val/IntegralNormalizedMeanAbsoluteError": nmape[0].item(),
-                "val_spin/IntegralNormalizedMeanAbsoluteError": nmape[1].item(),
-            }
-        return {"val/IntegralNormalizedMeanAbsoluteError": nmape.item()}
+        # ── 汇总指标 ─────────────────────────────────────────────────────────
+        metrics = {}
+
+        # (1) NMAPE_rho (%)
+        den = acc["nmape_rho_den"].clamp(min=1e-12)
+        metrics["val/NMAPE_rho"] = (acc["nmape_rho_num"] / den * 100.0).item()
+
+        # 兼容旧接口：保留原始 key 供 best_nmape 判断
+        metrics["val/IntegralNormalizedMeanAbsoluteError"] = metrics["val/NMAPE_rho"]
+
+        # (2) NMAE_grad (%)
+        if acc["grad_ref_sum"].item() > 0:
+            metrics["val/NMAE_grad"] = (acc["grad_mae_sum"] / acc["grad_ref_sum"].clamp(min=1e-12) * 100.0).item()
+
+        # (3) MAE_color
+        if acc["color_count"].item() > 0:
+            metrics["val/MAE_color"] = (acc["color_ae_sum"] / acc["color_count"]).item()
+
+        # (4) IGMH_fg_MAE (e/Å⁴)
+        if acc["igmh_fg_count"].item() > 0:
+            metrics["val/IGMH_fg_MAE"] = (acc["igmh_fg_mae_sum"] / acc["igmh_fg_count"]).item()
+
+        # (5) IGMH_cls_acc (%)
+        if acc["igmh_cls_total"].item() > 0:
+            metrics["val/IGMH_cls_acc"] = (acc["igmh_cls_correct"] / acc["igmh_cls_total"] * 100.0).item()
+
+        return metrics
         
 
     def fit(self, train_dl, valid_dl, steps):
