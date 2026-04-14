@@ -55,6 +55,11 @@ class IGMHInferenceEngine:
         cutoff          : float 截断半径 (A), None 则从配置中读取
         """
         self.device = device
+        # >>> 新增：丝滑指定设备的核心逻辑 >>>
+        # 如果传入的是 GPU 设备，强制让当前 PyTorch 进程认这块卡为 "老大"
+        # 这样后面的 torch.cuda.empty_cache() 就只会去清空你指定的卡，再也不会去碰 GPU 0 了！
+        if self.device.type == 'cuda':
+            torch.cuda.set_device(self.device)
 
         # ── 1. 解析配置 ─────────────────────────────────────────────
         with open(config_path, 'r', encoding='utf-8') as f:
@@ -68,6 +73,10 @@ class IGMHInferenceEngine:
         self.model.to(self.device)
         self.model.eval()
         print(f"[Engine] Model loaded on {self.device}, cutoff={self.cutoff} A")
+        
+        # >>> 新增：冻结权重，挽救 80% 的显存占用 >>> 放心加，绝对不会影响你算 probe_xyz 的空间梯度
+        for param in self.model.parameters():
+            param.requires_grad = False
 
         # ── 3. 图构建器 (不限制探针数量) ───────────────────────────
         self.graph_ctor = GraphConstructor(cutoff=self.cutoff, num_probes=None)
@@ -141,7 +150,11 @@ class IGMHInferenceEngine:
         batch = collate_list_of_dicts([graph_dict], pin_memory=False)
         batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v
                  for k, v in batch.items()}
-
+        # >>> 添加这行诊断代码 >>>
+        print(f"[DEBUG] QM原子数: {batch['num_nodes'][0]}, "
+              f"QM-QM边数: {batch['num_atom_edges'][0]}, "
+              f"探针-QM边数: {batch['num_probe_edges'][0]}")
+        # <<< 诊断代码结束 <<<
         # ── 开启探针坐标梯度追踪 ───────────────────────────────────
         probe_xyz = batch['probe_xyz'].detach().requires_grad_(True)
         batch['probe_xyz'] = probe_xyz
@@ -306,8 +319,6 @@ class IGMHInferenceEngine:
             if (i + 1) % 20 == 0 or (i + 1) == n_batches:
                 print(f"  batch {i+1}/{n_batches} done")
 
-            # 释放 GPU 显存
-            torch.cuda.empty_cache()
 
         return {
             'rho': np.concatenate(all_rho),

@@ -364,3 +364,106 @@ def write_cube_file(filepath, comment1, comment2, atom_coords_bohr, atom_Z,
                     f.write(line_str + "\n")
 
     print(f"[Cube] written: {filepath}")
+
+
+from scipy.spatial import KDTree
+
+def extract_nci_anchors_meanshift(
+    grid_points_bohr, dg_inter, sl2r, active_mask, 
+    bandwidth_angs=1.5, min_dist_angs=0.8,  # 新增: 最小排斥距离
+    dg_threshold=0.005, hbond_thresh=-0.02, steric_thresh=0.01
+):
+    """
+    基于 KD-Tree 的快速加权均值漂移聚类 (带距离排斥约束)，提取 NCI 虚拟锚点。
+    Parameters
+    ----------
+    grid_points_bohr : ndarray (N_total, 3) - 全局网格坐标(Bohr)
+    dg_inter         : ndarray (N_total,) - IGMH 作用力强度
+    sl2r             : ndarray (N_total,) - sign(lambda2)*rho 作用力类型
+    active_mask      : ndarray (N_total,) - 预筛选掩码 (dogrid)
+    bandwidth_angs   : float - 聚类带宽/分辨率 (Angstrom)
+    min_dist_angs:  严格保证输出的任意两个锚点之间，距离必须大于此值 (建议 0.8 - 1.2)
+    dg_threshold     : float - 忽略 dg_inter 低于此值的噪声点
+    hbond_thresh     : float - sl2r 小于此值为强吸引(氢键, 蓝)
+    steric_thresh    : float - sl2r 大于此值为强排斥(位阻, 红), 中间为范德华(绿)
+    
+    Returns
+    -------
+    anchors_angs   : ndarray (K, 3) - 聚类得到的锚点坐标 (Angstrom)
+    anchor_colors  : list[str] - 每个锚点对应的 Plotly 颜色
+
+    """
+    BOHR_TO_ANGS = 0.529177210903
+    
+    valid_mask = active_mask & (dg_inter > dg_threshold)
+    pts_angs = grid_points_bohr[valid_mask] * BOHR_TO_ANGS
+    weights = dg_inter[valid_mask]
+    rho_vals = sl2r[valid_mask]
+
+    if len(pts_angs) == 0:
+        print("[MeanShift] 警告: 没有满足条件的 NCI 活跃点。")
+        return np.array([]), []
+
+    # 按权重(相互作用强度)从大到小排序，优先确立最强烈的热点
+    sort_idx = np.argsort(weights)[::-1]
+    pts_sorted = pts_angs[sort_idx]
+    
+    tree = KDTree(pts_angs)
+    visited = np.zeros(len(pts_angs), dtype=bool)
+    
+    anchors = []
+    anchor_colors = []
+    
+    for i in range(len(pts_sorted)):
+        original_idx = sort_idx[i]
+        if visited[original_idx]:
+            continue
+
+        current_center = pts_angs[original_idx]
+
+        # 1. 均值漂移寻找局部最高点
+        for _ in range(15):
+            idx = tree.query_ball_point(current_center, r=bandwidth_angs)
+            if len(idx) == 0: break
+            
+            local_pts = pts_angs[idx]
+            local_w = weights[idx]
+            new_center = np.average(local_pts, axis=0, weights=local_w)
+            
+            shift = np.linalg.norm(new_center - current_center)
+            current_center = new_center
+            if shift < 1e-3: 
+                break
+
+        # ==========================================
+        # 2. 核心修复：最小距离排斥检查 (NMS)
+        # ==========================================
+        is_too_close = False
+        if len(anchors) > 0:
+            # 计算当前找到的新锚点，与所有已存在锚点的距离
+            dist_to_existing = np.linalg.norm(np.array(anchors) - current_center, axis=1)
+            if np.min(dist_to_existing) < min_dist_angs:
+                is_too_close = True # 距离太近了，抛弃这个较弱的锚点
+        
+        # 将该区域标记为已访问 (无论是否抛弃，这片区域都已经搜索过了)
+        idx_visited = tree.query_ball_point(current_center, r=bandwidth_angs)
+        visited[idx_visited] = True
+
+        if is_too_close:
+            continue # 触发排斥，跳过记录
+
+        # 3. 记录有效锚点
+        anchors.append(current_center)
+        
+        # 确定物理受力类型
+        _, nearest_idx = tree.query(current_center)
+        val = rho_vals[nearest_idx]
+        if val < hbond_thresh:
+            anchor_colors.append("blue")
+        elif val > steric_thresh:
+            anchor_colors.append("red")
+        else:
+            anchor_colors.append("green")
+
+    print(f"[MeanShift] 聚类完成: 提取出 {len(anchors)} 个空间独立的虚拟锚点 (间距 >= {min_dist_angs}A)。")
+    return np.array(anchors), anchor_colors
